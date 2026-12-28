@@ -9,7 +9,7 @@ import { createPlayerState, createPlayerSystem } from "../src/systems/player.js"
 function playerHarness() {
   const handlers = {};
   globalThis.addEventListener = (type, fn) => (handlers[type] ??= []).push(fn);
-  globalThis.navigator = { getGamepads: () => [] };
+  Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => [] }, configurable: true, writable: true }); // Node 21+ makes navigator read-only
   const flat = () => 0;
   const position = {
     x: 0, y: 0, z: 0,
