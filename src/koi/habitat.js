@@ -1,5 +1,6 @@
 import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { DT, WIDTH, HEIGHT, floorAt, Pond, shore } from "./physics.js";
+import { createWaterMaterial } from "../water.js";
 
 export const POND_X = -15;
 export const POND_Z = -8;
@@ -21,67 +22,11 @@ export function pondHeight(x, z, base, waterline) {
 function waterSurface(T, waves, time) {
   const geometry = new T.PlaneGeometry(WIDTH, HEIGHT);
   geometry.rotateX(-Math.PI / 2);
-  return new T.Mesh(geometry, new T.ShaderMaterial({
-    fog: true,
-    transparent: true,
-    depthWrite: false,
-    side: T.DoubleSide,
-    uniforms: {
-      ...T.UniformsUtils.clone(T.UniformsLib.fog),
-      waves: { value: waves },
-      pondTime: { value: time },
-      stormLight: { value: 0 },
-    },
-    vertexShader: `
-      varying vec3 waterPoint;
-      varying vec2 pondPoint;
-      #include <fog_pars_vertex>
-      void main() {
-        pondPoint = position.xz;
-        waterPoint = (modelMatrix * vec4(position, 1.)).xyz;
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.);
-        gl_Position = projectionMatrix * mvPosition;
-        #include <fog_vertex>
-      }
-    `,
-    fragmentShader: `
-      uniform sampler2D waves;
-      uniform float pondTime;
-      uniform float stormLight;
-      varying vec3 waterPoint;
-      varying vec2 pondPoint;
-      #include <fog_pars_fragment>
-      void main() {
-        vec2 p = pondPoint;
-        float r = length(p / vec2(4.35,3.43));
-        if (r > 1.03) discard;
-        vec2 slope = (texture2D(waves,p/vec2(9.6,7.6)+.5).rg-128./255.)*3.25;
-        float a = p.x*13.6+p.y*8.1+pondTime*1.12;
-        float b = p.x*7.3-p.y*16.1+pondTime*.84;
-        vec3 n = normalize(vec3(-slope.x-.026*cos(a)-.016*cos(b),1.,-slope.y-.019*cos(a)+.025*cos(b)));
-        vec3 v = normalize(cameraPosition-waterPoint);
-        if (v.y < 0.) n = -n;
-        float fresnel = pow(1.-clamp(dot(n,v),0.,1.),4.);
-        vec3 ray = reflect(-v,n);
-        float sun = pow(max(0.,dot(ray,normalize(vec3(-35.,55.,-42.)))),86.);
-        vec2 silhouette = ray.xz / max(.13, .27 + ray.y);
-        float canopy = sin(silhouette.x*12.+cos(silhouette.y*13.))*sin(silhouette.y*19.+ray.y*14.);
-        vec3 horizon = mix(vec3(.58,.39,.23),vec3(.43,.22,.28),stormLight);
-        vec3 zenith = mix(vec3(.24,.39,.48),vec3(.10,.21,.31),stormLight);
-        vec3 sky = mix(horizon,zenith,smoothstep(.03,.69,ray.y));
-        float trees = (1. - smoothstep(.14,.48,ray.y)) * smoothstep(-.12,.46,canopy);
-        sky = mix(sky,vec3(.031,.062,.044),trees*.86);
-        vec3 rgb = mix(vec3(.032,.109,.086),sky,.22+fresnel*.72);
-        rgb += sun*mix(vec3(1.4,1.06,.68),vec3(.46,.27,.33),stormLight);
-        rgb += min(length(slope)*1.35,.22)*vec3(.50,.73,.63);
-        float opacity = min(.87,.19+fresnel*.59+sun*.22+length(slope)*.24);
-        gl_FragColor = vec4(rgb,opacity);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-      }
-    `,
-  }));
+  // Shared water shader (src/water.js): depth tint, shore foam and reflections of the sky dome.
+  const material = createWaterMaterial(T, "pond", { waves: { value: waves } });
+  material.uniforms.pondTime.value = time;
+  material.uniforms.waterScale.value = SCALE;
+  return new T.Mesh(geometry, material);
 }
 
 function addShore(T, habitat, elevation) {
@@ -113,6 +58,7 @@ function addShore(T, habitat, elevation) {
   stone.setAttribute("color", new T.Float32BufferAttribute(mineral, 3));
   stone.computeVertexNormals();
   const material = new T.MeshStandardMaterial({ roughness: 0.93, vertexColors: true });
+  material.userData.surfaceKind = "stone"; // atmosphere adds the world-space stone detail
   const gravel = new T.IcosahedronGeometry(1, 1);
   const grit = new Float32Array(gravel.attributes.position.count * 3).fill(.70);
   gravel.setAttribute("color", new T.BufferAttribute(grit, 3));

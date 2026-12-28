@@ -1,3 +1,5 @@
+import { resolveBody, surfaceHeight } from "./parkour.js";
+
 const BODY_RADIUS = .30;
 const LANDING_GAP = .58;
 export const VAULT_SECONDS = .64;
@@ -87,11 +89,19 @@ export function clearVaultBarrier(position, barriers) {
   return { x, z };
 }
 
-export function vaultSavePosition(position, height, barriers, allowCap) {
+export function vaultSavePosition(position, height, barriers, allowCap, course = null) {
   const ground = height(position.x, position.z);
-  const floor = vaultBarrierFloor(position, ground, barriers);
+  const courseFloor = course ? surfaceHeight(course, position.x, position.z, position.y) : -Infinity;
+  const floor = Math.max(vaultBarrierFloor(position, ground, barriers), courseFloor);
   if (allowCap && floor > ground && Math.abs(position.y - floor) < .025)
     return [position.x, floor, position.z];
-  const { x, z } = clearVaultBarrier(position, barriers);
-  return [x, height(x, z), z];
+  let { x, z } = clearVaultBarrier(position, barriers);
+  let y = height(x, z);
+  if (course) {
+    const body = resolveBody(course, x, z, y);
+    x = body.x;
+    z = body.z;
+    y = height(x, z);
+  }
+  return [x, y, z];
 }

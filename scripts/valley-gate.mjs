@@ -45,13 +45,20 @@ try {
   } else {
     console.log(`Ultra 4K production check ${graphics}`);
   }
-  for (const suite of ["sakura", "storm", "valley", "combat", "koi", "warrior", "vault", "mission"]) {
+  for (const suite of ["sakura", "storm", "valley", "combat", "koi", "warrior", "vault", "traversal", "mission", "journal", "region"]) {
     const script = suite === "valley" ? "valley-regression" : `${suite}-browser`;
     await run(process.execPath, [`scripts/${script}.mjs`], {
       BASE_URL: baseURL,
       EVIDENCE_DIR: suite === "valley" ? evidence : resolve(evidence, suite),
     });
   }
+  // Probe, system order and the balanced-tier budget at spawn, cedar and both terrace boundary views; full table: scripts/perf-browser.mjs.
+  await run(process.execPath, ["scripts/perf-browser.mjs"], {
+    BASE_URL: baseURL,
+    EVIDENCE_DIR: resolve(evidence, "perf"),
+    PERF_TIERS: process.env.PERF_TIERS || "balanced",
+    PERF_AREAS: process.env.PERF_AREAS || "spawn,cedar,terrace,terrace-north",
+  });
   await report({ passed: true, status: "complete", baseURL, graphics });
 } catch (error) {
   if (graphics === "running") graphics = "failed";

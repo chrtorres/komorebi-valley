@@ -1,5 +1,7 @@
 import { MathUtils, Quaternion, Vector2, Vector3 } from "three";
 
+import { connectSkinnedRonin } from "./ronin-animation.js";
+
 const { clamp, lerp, euclideanModulo, smoothstep } = MathUtils;
 const angleDelta = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
 const smooth = t => t * t * (3 - 2 * t);
@@ -11,6 +13,21 @@ const blinkIntervals = [4.1, 3.2, 5.4, 2.8];
 const stopGrace = .06;
 const settlingStepTime = .18;
 const settledTime = stopGrace + 2 * settlingStepTime;
+
+// Track trials in Dorn, Schache & Pandy (2012), Table 2: m/s, strides/s, contact seconds.
+const runTiming = [[3.5, 1.31, .243], [5.2, 1.47, .188], [7, 1.75, .145], [9, 2.18, .118]];
+
+function runningStride(speed, scale) {
+  const index = clamp(runTiming.findLastIndex(([pace]) => pace <= speed), 0, runTiming.length - 2);
+  const [start, startRate, startContact] = runTiming[index];
+  const [end, endRate, endContact] = runTiming[index + 1];
+  const mix = clamp((speed - start) / (end - start), 0, 1);
+  const rate = lerp(startRate, endRate, mix);
+  return { cycle: speed / (scale * rate), stance: rate * lerp(startContact, endContact, mix) };
+}
+
+// Short easing regions keep the swinging boot's world velocity continuous at contact.
+const swingEdge = t => t * (1 - t) ** 24 * (1 + 24 * t);
 
 // A stance foot travels backward through local space by the distance the body moved.
 export function strideFoot(phase, cycleMeters, stance, lift) {
@@ -47,8 +64,9 @@ function footPitch(phase, stance, contact, push) {
 }
 
 // Vector2's y component represents world Z. The support point stays there while the body turns.
-function plantedStep(foot, phase, path, rest, cycle, stance, lift, gait, running, blend, constrain) {
+function plantedStep(foot, phase, path, rest, profile, constrain) {
   const { travel, direction, forward, heading } = path;
+  const { cycle, stance, lift, gait, running, athletic, blend } = profile;
   const strike = cycle * stance / 2 * gait;
   const base = new Vector2(rest * Math.cos(heading), -rest * Math.sin(heading)).add(travel);
   const contactPitch = lerp(-.40, .10, running) * gait * forward;
@@ -59,6 +77,8 @@ function plantedStep(foot, phase, path, rest, cycle, stance, lift, gait, running
     foot.nextHeading = undefined;
     foot.contactPitch = foot.nextPitch ?? contactPitch;
     foot.pushPitch = lerp(.47, .62, running) * gait * forward;
+    foot.lift = lift;
+    foot.athletic = athletic;
     foot.nextStrike = undefined;
     foot.nextPitch = undefined;
   }
@@ -87,10 +107,17 @@ function plantedStep(foot, phase, path, rest, cycle, stance, lift, gait, running
     foot.nextPitch = lerp(foot.nextPitch ?? contactPitch, contactPitch, blend);
     foot.nextHeading = heading;
   }
+  // Ease acceleration as well as velocity at each planted endpoint.
+  const swingEase = swing ** 3 * (10 + swing * (-15 + 6 * swing));
+  // The root travels (1 - stance) of a stride during swing. Account for that
+  // travel so the boot stays in reach without changing a planted contact.
+  const swingTravel = swing - swingEdge(swing) + swingEdge(1 - swing);
+  const recovery = lerp(swingEase, lerp(swingTravel, swingEase, foot.stance), foot.athletic);
+  const liftPhase = swing + 1.2 * foot.athletic * swing * (1 - swing) ** 2;
   return {
-    point: foot.anchor.clone().lerp(foot.nextStrike, smooth(swing)),
-    heading: foot.heading + angleDelta(foot.heading, foot.nextHeading) * smooth(swing),
-    rise: lift * Math.sin(Math.PI * swing) ** 2,
+    point: foot.anchor.clone().lerp(foot.nextStrike, recovery),
+    heading: foot.heading + angleDelta(foot.heading, foot.nextHeading) * swingEase,
+    rise: lerp(lift, foot.lift, foot.athletic) * Math.sin(Math.PI * liftPhase) ** 2,
     pitch: footPitch(phase, foot.stance, foot.nextPitch, foot.pushPitch),
     load: 0,
   };
@@ -109,7 +136,54 @@ function settleFoot(foot, time) {
   };
 }
 
-export function connectWarrior(scene) {
+// Kusazuri secondary motion: the tassets hang from the belt like short pendulums
+// (hem about 0.35 m below the cord, natural frequency sqrt(g/L) ≈ 5.3 rad/s), lacquered
+// plates laced loosely enough to swing but damped by the cords and the legs behind them.
+//  - Linear: the hem tilts against body acceleration (equilibrium tilt = -a/g), so a
+//    curving run throws it outward and a stop swings it forward.
+//  - Twist: the skirt's yaw lags the hips. Angular acceleration winds it up, and air drag
+//    trails it a little behind a sustained turn; it springs back once the turn ends.
+const SKIRT = Object.freeze({
+  omega: Math.sqrt(9.81 / .35), damping: .38,
+  twistOmega: 6.5, twistDamping: .42, twistDrag: 1.6,
+  maxTilt: .45, maxTwist: .4, maxAccel: 25, maxYawRate: 14, substep: 1 / 120,
+});
+
+/** Advance the skirt pendulum (world-space tilt x/z, yaw lag). Pure; mutates and returns `state`. */
+export function stepSkirt(state, { dt, velX, velZ, yawRate }, tuning = SKIRT) {
+  if (!(dt > 0)) return state;
+  yawRate = clamp(yawRate, -tuning.maxYawRate, tuning.maxYawRate);
+  let ax = (velX - (state.velX ?? velX)) / dt, az = (velZ - (state.velZ ?? velZ)) / dt;
+  const accel = Math.hypot(ax, az);
+  if (accel > tuning.maxAccel) { ax *= tuning.maxAccel / accel; az *= tuning.maxAccel / accel; }
+  const yawAccel = clamp((yawRate - (state.yawRate ?? yawRate)) / dt, -120, 120);
+  state.velX = velX; state.velZ = velZ; state.yawRate = yawRate;
+  const { omega: w, damping: z, twistOmega: tw, twistDamping: tz } = tuning;
+  const steps = Math.ceil(dt / tuning.substep), h = dt / steps;
+  for (let n = 0; n < steps; n++) {
+    // Semi-implicit Euler keeps the damped spring stable at any frame rate.
+    state.vx += h * (-w * w * (state.x + ax / 9.81) - 2 * z * w * state.vx);
+    state.vz += h * (-w * w * (state.z + az / 9.81) - 2 * z * w * state.vz);
+    state.x += h * state.vx;
+    state.z += h * state.vz;
+    state.twistV += h * (-tw * tw * state.twist - 2 * tz * tw * state.twistV - yawAccel - tuning.twistDrag * yawRate);
+    state.twist += h * state.twistV;
+  }
+  const tilt = Math.hypot(state.x, state.z);
+  if (tilt > tuning.maxTilt) { state.x *= tuning.maxTilt / tilt; state.z *= tuning.maxTilt / tilt; }
+  if (Math.abs(state.twist) > tuning.maxTwist) { state.twist = Math.sign(state.twist) * tuning.maxTwist; state.twistV = 0; }
+  return state;
+}
+
+export const restingSkirt = () => ({ x: 0, z: 0, vx: 0, vz: 0, twist: 0, twistV: 0 });
+
+export function connectWarrior(scene, clips = []) {
+  return scene.getObjectByName("RoninRig")
+    ? connectSkinnedRonin(scene, clips, connectProceduralWarrior)
+    : connectProceduralWarrior(scene);
+}
+
+function connectProceduralWarrior(scene) {
   const node = name => scene.getObjectByName(name);
   const root = node("ValleyWarrior");
   const pelvis = node("WarriorPelvis");
@@ -140,11 +214,13 @@ export function connectWarrior(scene) {
   const twist = new Quaternion();
   const restPelvisX = pelvis.position.x;
   let footStates = [], groundSteps, settling, restarting, visualHeading;
-  let hipShift = 0, previousForwardSpeed = 0, brakeLean = 0;
+  let skirt = restingSkirt();
+  const panelBase = panels.map(panel => panel.rotation.x);
+  let hipShift = 0, runCrouch = 0, previousForwardSpeed = 0, brakeLean = 0;
   let vaultProgress = 0, vaultRelease = vaultBlendOut;
   let chestPitch = chest.rotation.x;
   let blinkClock = 0, blinkInterval = 2.6, blinkCount = 0;
-  return ({ dt, distance, forward, sideways = 0, heading = 0, grounded, vertical, leap, landed, vault, pose, reset, committedFacing }) => {
+  const animate = ({ dt, distance, forward, sideways = 0, heading = 0, grounded, vertical, leap, landed, vault, pose, reset, committedFacing }) => {
     if (blink !== undefined) {
       blinkClock += dt;
       if (blinkClock >= blinkInterval + .156) {
@@ -164,8 +240,9 @@ export function connectWarrior(scene) {
       travel.set(0, 0);
       footStates.length = 0;
       groundSteps = settling = restarting = undefined;
-      gait = pace = hipShift = brakeLean = previousForwardSpeed = 0;
+      gait = pace = hipShift = runCrouch = brakeLean = previousForwardSpeed = 0;
       phase = 0;
+      skirt = restingSkirt();
     }
     const worldX = sideways * Math.cos(heading) + forward * Math.sin(heading);
     const worldZ = forward * Math.cos(heading) - sideways * Math.sin(heading);
@@ -195,15 +272,21 @@ export function connectWarrior(scene) {
       brakeLean = lerp(brakeLean, grounded ? clamp(acceleration * .002, -.085, .085) : 0, blend);
       previousForwardSpeed = forwardSpeed;
     }
-    const running = smoothstep(pace, 3.6, 7) * smoothstep(forward, .25, .95);
+    const forwardGait = smoothstep(forward, .25, .95);
+    const fast = smoothstep(pace, 3.6, 7);
+    const athletic = committedFacing ? 0 : smoothstep(pace, 1.9, 3.35) * forwardGait;
+    const fallbackRun = fast * forwardGait;
+    const running = lerp(fallbackRun, lerp(.55, 1, fast), athletic);
     const shuffle = committedFacing && !snap ? smoothstep(Math.abs(sideways), .38, .98) * smoothstep(pace, .3, 2) : 0;
-    const cycle = lerp(lerp(lerp(.78, 1.78, smoothstep(pace, .45, 3.6)), 3.48, running), 1.02, shuffle);
-    const stance = lerp(.56, .28, running);
+    const walkCycle = lerp(.78, 1.78, smoothstep(pace, .45, 3.6));
+    const timing = runningStride(pace, scale);
+    const cycle = lerp(lerp(lerp(walkCycle, 3.48, fallbackRun), timing.cycle, athletic), 1.02, shuffle);
+    const stance = lerp(lerp(.56, .28, fallbackRun), timing.stance, athletic);
     if (landed) {
       landingDuration = leap ? .34 : .17;
       landing = landingDuration;
     } else landing = grounded ? Math.max(0, landing - dt) : 0;
-    const lift = lerp(.12, .30, running) * gait;
+    const lift = (lerp(.085, .23, running) + .09 * athletic) * gait;
     const toLocal = (step, i) => {
       const x = step.point.x - travel.x, z = step.point.y - travel.y;
       return { ...step, stride: x * sin + z * cos, lateral: x * cos - z * sin - restWidths[i], yaw: angleDelta(heading, step.heading) };
@@ -243,6 +326,7 @@ export function connectWarrior(scene) {
       travel.addScaledVector(direction, distance / scale);
       settling = undefined;
       const path = { travel, direction, forward: distance ? forward : 0, heading };
+      const profile = { cycle, stance, lift, gait, running, athletic, blend };
       const right = new Vector2(cos, -sin);
       groundSteps = legs.map((_, i) => {
         const side = Math.sign(restWidths[i]);
@@ -255,7 +339,7 @@ export function connectWarrior(scene) {
           point.addScaledVector(right, Math.max(0, .11 - separation) * side);
         };
         return toLocal(plantedStep(footStates[i] ??= {}, euclideanModulo(phase + i * .5, 1),
-          path, restWidths[i] + side * shuffle * .17, cycle, stance, lift, gait, running, blend, constrain), i);
+          path, restWidths[i] + side * shuffle * .17, profile, constrain), i);
       });
       if (restarting) {
         restarting.elapsed += dt;
@@ -346,8 +430,9 @@ export function connectWarrior(scene) {
         load: step.load,
       };
     });
-    const supportSide = steps[1].load - steps[0].load;
-    hipShift = lerp(hipShift, (supportSide * .045 + clamp(sideways * speed * .008, -.04, .04)) * gait, blend);
+    const [leftLoad, rightLoad] = steps.map(step => step.load ** 2);
+    const supportSide = rightLoad - leftLoad;
+    hipShift = lerp(hipShift, (supportSide * .032 + clamp(sideways * speed * .008, -.04, .04)) * gait, blend);
     pelvis.position.x = restPelvisX + hipShift;
     // Lower the hips as required to keep both ankle targets inside the leg's reach.
     const requiredSink = Math.max(...steps.map(({ stride, rise, lateral }, i) => {
@@ -356,8 +441,11 @@ export function connectWarrior(scene) {
     }));
     const lead = steps[0].gaitStride - steps[1].gaitStride;
     const doubleSupport = .5 + .5 * Math.cos(4 * Math.PI * (phase - .03));
-    const sprintLoad = Math.max(steps[0].load, steps[1].load);
-    const gaitSink = gait * lerp(.012 + .04 * doubleSupport, -.048 + .124 * sprintLoad, running);
+    const sprintLoad = Math.max(leftLoad, rightLoad);
+    const stanceSink = lerp(.012 + .026 * doubleSupport, -.023 + .087 * sprintLoad, running);
+    // Keep the belt moving continuously when a lock changes the footwork immediately.
+    runCrouch = lerp(runCrouch, athletic, blend);
+    const gaitSink = gait * lerp(stanceSink, .085 + .045 * sprintLoad, runCrouch);
     const sink = Math.max(requiredSink, gaitSink + .43 * brace + .14 * gather) +
       (guarding ? .025 : 0) + .13 * impact;
     pelvis.position.y = hipHeight - sink;
@@ -366,7 +454,7 @@ export function connectWarrior(scene) {
     chestPitch = lerp(chestPitch, lean, blend);
     chest.rotation.x = chestPitch + .82 * brace + .45 * gather;
     chest.rotation.y = lerp(chest.rotation.y, strike - lead * lerp(.12, .18, running) * balance, blend);
-    chest.rotation.z = lerp(chest.rotation.z, (-supportSide * gait * lerp(.075, .046, running) - sideways * speed * .016) * balance, blend);
+    chest.rotation.z = lerp(chest.rotation.z, (-supportSide * gait * lerp(.050, .038, running) - sideways * speed * .016) * balance, blend);
     if (head) {
       head.rotation.x = lerp(head.rotation.x, -.68 * chest.rotation.x + .14 * brace, blend);
       head.rotation.y = lerp(head.rotation.y, -.58 * chest.rotation.y, blend);
@@ -392,7 +480,7 @@ export function connectWarrior(scene) {
       const side = i ? 1 : -1;
       const swing = -side * lead;
       const target = guarding ? -.70 : charge || attacking ? -.52 - strike
-        : swing * lerp(.37, .62, running) - .10 * gait * running - tuck * 1.8;
+        : swing * lerp(.34, .55, running) - .10 * gait * running - tuck * 1.8;
       upper.rotation.x = lerp(upper.rotation.x, target, blend);
       upper.rotation.z = lerp(upper.rotation.z, armRoll[i] + side * (tuck * .6 + .13 * brace), blend);
       const elbow = lerp(.24, 1.05, running * gait) + Math.max(0, -swing) * .25;
@@ -403,11 +491,28 @@ export function connectWarrior(scene) {
         forearm.rotation.x = lerp(forearm.rotation.x, -.12, brace);
       }
     });
+    // Body velocity and the displayed yaw rate drive the skirt; a snapped facing is not a swing.
+    const velocity = dt > 0 ? distance / dt : 0;
+    stepSkirt(skirt, {
+      dt, velX: worldX * velocity, velZ: worldZ * velocity,
+      yawRate: snap || !(dt > 0) ? 0 : turn / dt,
+    });
+    // World tilt into the hips' frame: forward (+Z) and lateral (+X).
+    const tiltForward = skirt.x * sin + skirt.z * cos;
+    const tiltSide = skirt.x * cos - skirt.z * sin;
     panels.forEach((panel, i) => {
       const side = i * Math.PI / 4;
       const flare = Math.max(0, Math.cos(side)) * (.9 * tuck + .18 * gait + .54 * gather);
       const sway = Math.sin(phase * Math.PI * 2 + side) * gait * .11;
-      panel.rotation.x = lerp(panel.rotation.x, -flare + sway, blend);
+      panelBase[i] = lerp(panelBase[i], -flare + sway, blend);
+      // Outward swing lifts the plate; inward is stopped by the thigh behind it.
+      const radial = tiltSide * Math.sin(side) + tiltForward * Math.cos(side);
+      const tangential = tiltSide * Math.cos(side) - tiltForward * Math.sin(side);
+      panel.rotation.x = panelBase[i] - (radial > 0 ? radial : radial * .25);
+      panel.rotation.z = tangential + skirt.twist * .9;
     });
   };
+  // Stride phase, 0..1: the left foot strikes at 0 and the right at .5.
+  animate.gaitPhase = () => phase;
+  return animate;
 }

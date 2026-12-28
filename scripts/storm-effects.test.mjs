@@ -141,30 +141,59 @@ test("ascension spreads weapon pose, pooled effects expire, boss hazard uses ori
   );
   f.view.dispose();
 });
-test("reference helices use two static shader ribbons; airborne uniforms advance and cloth tails flutter", () => {
-  const f = fixture();
-  f.view.update({ ...active, hover: true }, 0.05);
-  const helices = f.player.getObjectByName("StormCyanHelices");
-  assert.equal(helices.visible, true);
-  assert.equal(helices.children.length, 2);
-  const ribbon = helices.children[0],
-    buffer = ribbon.geometry.attributes.position.array,
-    mat = ribbon.material;
+test("storm crown: three wide static helices, pooled ground forks, ascend shockwave, reduced-motion still pose", () => {
+  const scene = new T.Scene(), player = new T.Group();
+  scene.add(player);
+  let seed = 3;
+  const rng = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const view = createStormEffects(T, scene, player, { rng });
+  view.update({ ...active, hover: true }, 0.05);
+  const crown = player.getObjectByName("StormCrown");
+  assert.equal(crown.visible, true);
+  assert.equal(crown.children.length, 3);
+  const radii = crown.children.map((ribbon) => {
+    const p = ribbon.geometry.attributes.position;
+    let r = 0;
+    for (let i = 0; i < p.count; i++) r += Math.hypot(p.getX(i), p.getZ(i));
+    return r / p.count;
+  });
+  // Wide, not cramped: every coil sits well outside the old ~1 m helices.
+  assert.ok(radii.every((r) => r > 2.2 && r < 4.3), radii.join());
+  const ribbon = crown.children[0], mat = ribbon.material, buffer = ribbon.geometry.attributes.position.array;
   assert.equal(mat.isShaderMaterial, true);
   assert.equal(mat.depthWrite, false);
   assert.equal(mat.blending, T.AdditiveBlending);
-  assert.equal(ribbon.geometry.attributes.position.count, 322);
-  assert.equal(ribbon.geometry.index.count, 960);
-  const time = mat.uniforms.time.value,
-    tail = f.player.getObjectByName("StormRobeTail_0"),
-    angle = tail.rotation.x;
-  f.view.update({ ...active, hover: true }, 0.05);
+  assert.equal(mat.toneMapped, false);
+  const time = mat.uniforms.time.value, tail = player.getObjectByName("StormRobeTail_0"), angle = tail.rotation.x;
+  for (let i = 0; i < 20; i++) view.update({ ...active, hover: true }, 0.05);
   assert.ok(mat.uniforms.time.value > time);
   assert.equal(ribbon.geometry.attributes.position.array, buffer);
   assert.notEqual(tail.rotation.x, angle);
-  f.view.update({ ...active, hover: false, airborne: false }, 0.016);
-  assert.equal(helices.visible, false);
-  f.view.dispose();
+  const forks = scene.getObjectByName("StormCrownStrikes").children.filter((o) => o.name.startsWith("StormCrownFork_"));
+  assert.equal(forks.length, 8);
+  assert.ok(forks.some((o) => o.visible), "hovering throws forks to the ground");
+  const fork = forks.find((o) => o.visible), forkBuffer = fork.geometry.attributes.position.array;
+  // Landing points sit on the 4–9 m ring around the player.
+  const pts = fork.geometry.attributes.position, last = fork.geometry.drawRange.count;
+  assert.ok(last > 0);
+  let farthest = 0;
+  for (let i = 0; i < pts.count; i++) if (pts.getY(i) < 0.05) farthest = Math.max(farthest, Math.hypot(pts.getX(i), pts.getZ(i)));
+  assert.ok(farthest > 3.5 && farthest < 9.6, String(farthest));
+  view.update({ ...active, effects: [{ type: "ascend", x: 0, y: 0, z: 0 }] }, 0.016);
+  assert.equal(forks.filter((o) => o.visible).length, 8);
+  const wave = scene.getObjectByName("StormCrownStrikes").children.filter((o) => o.name.startsWith("StormStrike_") && o.visible);
+  for (let i = 0; i < 10; i++) view.update({ ...active, hover: true }, 0.03);
+  assert.ok(wave.some((o) => o.userData.radius === 10 && o.scale.x > 5), "ascend shockwave expands toward 10 m");
+  assert.equal(fork.geometry.attributes.position.array, forkBuffer);
+  const reducedTime = mat.uniforms.time.value;
+  view.update({ ...active, hover: true, reduced: true }, 0.05);
+  view.update({ ...active, hover: true, reduced: true }, 0.05);
+  assert.equal(mat.uniforms.time.value, reducedTime);
+  assert.ok(mat.uniforms.strength.value < 0.5);
+  assert.equal(forks.filter((o) => o.visible).length, 0);
+  for (let i = 0; i < 4; i++) view.update({ ...active, hover: false, airborne: false }, 0.1);
+  assert.equal(crown.visible, false);
+  view.dispose();
 });
 test("travel gear and wardrobe restore; shared source material remains unchanged and clone disposed", () => {
   const f = fixture(),
@@ -200,4 +229,46 @@ test("travel gear and wardrobe restore; shared source material remains unchanged
   original.dispose();
   robe.geometry.dispose();
   outside.geometry.dispose();
+});
+test("robe tails trail a turn and flare behind a hard stop, then settle", () => {
+  const still = fixture(), turning = fixture();
+  const tails = f => Array.from({ length: 5 }, (_, i) => f.player.getObjectByName(`StormRobeTail_${i}`));
+  const run = (f, frames, turn, speed = 7) => {
+    for (let i = 0; i < frames; i++) {
+      f.player.rotation.y += turn / 60;
+      f.player.position.x += Math.sin(f.player.rotation.y) * speed / 60;
+      f.player.position.z += Math.cos(f.player.rotation.y) * speed / 60;
+      f.view.update(active, 1 / 60);
+    }
+  };
+  run(still, 60, 0);
+  run(turning, 60, 0);
+  // Same clock, so the flutter matches; the difference is the swing.
+  let peak = 0;
+  for (let i = 0; i < 40; i++) {
+    run(still, 1, 0);
+    run(turning, 1, 4.5);
+    tails(turning).forEach((t, k) => { peak = Math.max(peak, Math.abs(t.rotation.z - tails(still)[k].rotation.z)); });
+  }
+  assert.ok(peak > .12, `tails swing through a sprint turn (${peak.toFixed(3)} rad)`);
+  // Hard stop from a sprint: the tails swing forward against the legs, then rebound backward.
+  // Braking at about 6 m/s², as the game's locomotion does.
+  for (let v = 7; v > 0; v -= 6 / 60) run(still, 1, 0, Math.max(0, v));
+  let flare = -Infinity;
+  const base = tails(still)[2].userData.flare;
+  for (let i = 0; i < 60; i++) {
+    run(still, 1, 0, 0);
+    flare = Math.max(flare, tails(still)[2].rotation.x - tails(still)[2].userData.flare);
+  }
+  assert.ok(Number.isFinite(base));
+  assert.ok(flare > .05, `the rebound flares the tails behind (${flare.toFixed(3)})`);
+  // Bring the turning body to rest on the same clock as the other one.
+  for (let v = 7; v > 0; v -= 6 / 60) run(turning, 1, 0, Math.max(0, v));
+  run(turning, 60, 0, 0);
+  run(turning, 240, 0, 0);
+  run(still, 240, 0, 0);
+  const settled = tails(turning).map((t, i) => Math.abs(t.rotation.z - tails(still)[i].rotation.z));
+  assert.ok(settled.every(z => z < .02), "swing settles once the body is still");
+  still.view.dispose();
+  turning.view.dispose();
 });

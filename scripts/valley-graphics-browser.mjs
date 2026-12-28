@@ -93,6 +93,118 @@ async function capture(page, name, expectedViewport, expectedBuffer, quality = "
   return sample;
 }
 
+// Contact shadows (V1 revision 1): the traveller's feet and a thin 17 cm post (a bamboo culm's
+// width) on open ground at noon, seen from 7 m (cascade 0), 30 m (cascade 1) and 70 m (cascade 2).
+// The camera system's lookAt is redirected to a fixed view, so the frame and the cascade fit use
+// that view. Captures: contact-<distance>m.png (full frame) and contact-<distance>m-zoom.png.
+// At 7 m and 30 m the ground just past each base, on the shadow side, must be darker than the
+// sunlit ground on the other side: a detached (peter-panned) shadow leaves it lit.
+// views: [camera distance m, camera pitch °, probe distance past the post's edge m].
+const CONTACT = { anchor: [3, 30], timeOfDay: "noon", views: [[7, 18, 0.03], [30, 25, 0.12], [70, 40, 0.3]] };
+async function contactShadows() {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, reducedMotion: "reduce" });
+  page.on("pageerror", error => report.errors.push(error.message));
+  await page.addInitScript(({ anchor, timeOfDay }) => {
+    if (sessionStorage.getItem("contact-seeded")) return;
+    localStorage.setItem("komorebi.journey.v1", JSON.stringify({ version: 1, position: [anchor[0], 0, anchor[1]], lit: [], yaw: 0, pitch: 0 }));
+    localStorage.setItem("komorebi.look.v1", JSON.stringify({ version: 1, timeOfDay, film: false }));
+    sessionStorage.setItem("contact-seeded", "1");
+  }, CONTACT);
+  const contactURL = new URL(url);
+  contactURL.searchParams.set("quality", "cinematic");
+  contactURL.searchParams.set("title", "0");
+  await page.goto(contactURL.href);
+  await page.waitForFunction(() => window.valley?.player.getObjectByName("ValleyWarrior") && window.valley.state.frames > 60);
+  const setup = await page.evaluate(() => {
+    const v = window.valley, camera = v.camera, scene = v.player.parent;
+    const base = Object.getPrototypeOf(Object.getPrototypeOf(camera));
+    window.__contactView = null;
+    camera.lookAt = function (...args) {
+      const view = window.__contactView;
+      if (!view) return base.lookAt.apply(this, args);
+      this.position.set(...view.position);
+      this.up.set(0, 1, 0);
+      return base.lookAt.call(this, ...view.target);
+    };
+    const sun = scene.getObjectByName("Sun cascade 0");
+    const toSun = sun.position.clone().sub(sun.target.position).normalize();
+    const plan = Math.hypot(toSun.x, toSun.z);
+    const shadow = [-toSun.x / plan, -toSun.z / plan], across = [shadow[1], -shadow[0]];
+    const feet = v.player.position.toArray();
+    // The post is a plain mesh with a fresh pale material. Cloning the warrior's first mesh and material breaks
+    // once the warrior is skinned: a box has no skin weights (it collapses, so neither post nor shadow renders)
+    // and the skin material's extra inputs (vertex colours, maps) turn the box black.
+    let boxMesh = null;
+    scene.traverse((o) => { if (!boxMesh && o.isMesh && !o.isSkinnedMesh && o.geometry?.type === "BoxGeometry") boxMesh = o; });
+    const box = boxMesh.geometry;
+    const sample = v.player.getObjectByProperty("isMesh", true);
+    const post = new boxMesh.constructor(box, new sample.material.constructor({ color: "#d8d0c0" }));
+    const at = [feet[0] + across[0] * 1.6 - shadow[0] * 0.4, 0, feet[2] + across[1] * 1.6 - shadow[1] * 0.4];
+    at[1] = v.world.height(at[0], at[2]);
+    post.position.set(at[0], at[1] + 1.25, at[2]);
+    post.rotation.set(0, 0, 0);
+    post.scale.set(0.17 / box.parameters.width, 2.5 / box.parameters.height, 0.17 / box.parameters.depth);
+    post.castShadow = post.receiveShadow = true;
+    post.name = "ContactPost";
+    scene.add(post);
+    return { feet, post: at, shadow, across, toSun: toSun.toArray() };
+  });
+  const results = [];
+  for (const [distance, pitchDegrees, probe] of CONTACT.views) {
+    const pitch = pitchDegrees * Math.PI / 180, { feet, post, across } = setup;
+    const target = [(feet[0] + post[0]) / 2, feet[1] + 0.3, (feet[2] + post[2]) / 2];
+    const position = [target[0] + across[0] * distance * Math.cos(pitch), target[1] + distance * Math.sin(pitch),
+      target[2] + across[1] * distance * Math.cos(pitch)];
+    await page.evaluate((view) => { window.__contactView = view; }, { position, target });
+    const start = await page.evaluate(() => window.valley.state.frames);
+    await page.waitForFunction(n => window.valley.state.frames > n + 12, start);
+    // Screen points: each base, a probe past it on the shadow side and one on the sunlit side.
+    const points = await page.evaluate(({ setup, probe }) => {
+      const v = window.valley, camera = v.camera, V = camera.position.constructor;
+      const px = (x, z) => {
+        const q = new V(x, v.world.height(x, z), z).project(camera);
+        return [Math.round((q.x + 1) / 2 * innerWidth), Math.round((1 - q.y) / 2 * innerHeight)];
+      };
+      const around = (p, reach) => ({
+        base: px(p[0], p[2]),
+        shaded: px(p[0] + setup.shadow[0] * reach, p[2] + setup.shadow[1] * reach),
+        lit: px(p[0] - setup.shadow[0] * reach, p[2] - setup.shadow[1] * reach),
+      });
+      return { feet: around(setup.feet, 0.35), post: around(setup.post, 0.085 + probe), cascades: v.state.lighting.cascades };
+    }, { setup, probe });
+    const file = `contact-${distance}m.png`;
+    const png = await page.screenshot({ path: path.join(evidence, file) });
+    const cx = (points.feet.base[0] + points.post.base[0]) / 2, cy = (points.feet.base[1] + points.post.base[1]) / 2;
+    const half = Math.max(60, Math.abs(points.feet.base[0] - points.post.base[0]) * 1.6);
+    const zoom = `contact-${distance}m-zoom.png`;
+    await page.screenshot({ path: path.join(evidence, zoom), clip: { x: cx - half, y: cy - half * 0.6, width: half * 2, height: half * 1.2 } });
+    const luminance = await page.evaluate(async ({ data, points }) => {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))]));
+      const canvas = new OffscreenCanvas(image.width, image.height);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      const at = ([x, y]) => {
+        const rgba = ctx.getImageData(x - 1, y - 1, 3, 3).data;
+        let sum = 0;
+        for (let i = 0; i < rgba.length; i += 4) sum += 0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2];
+        return sum / 9;
+      };
+      return Object.fromEntries(["feet", "post"].map(k => [k, { shaded: at(points[k].shaded), lit: at(points[k].lit) }]));
+    }, { data: png.toString("base64"), points });
+    const { texel, depthOffset, normalOffset, fitFov } = points.cascades;
+    results.push({ distance, probe, file, zoom, points, luminance, fitFov, texel, depthOffset, normalOffset });
+    if (distance <= 30)
+      for (const k of ["feet", "post"])
+        assert(luminance[k].shaded < luminance[k].lit * 0.9,
+          `${k} at ${distance} m: ground past the base on the shadow side (${luminance[k].shaded.toFixed(1)}) is not darker than the lit side (${luminance[k].lit.toFixed(1)})`);
+  }
+  report.contactShadows = { ...CONTACT, setup, results };
+  const { depthOffset, normalOffset } = results[0];
+  assert(depthOffset[0] < 0.02 && normalOffset[0] < 0.02, "cascade 0 offsets stay under 2 cm");
+  console.log(`PASS contact shadows at the feet and on a 17 cm post at ${CONTACT.views.map(([d]) => `${d} m`).join(", ")} (offsets cm, cascade 0: ${(depthOffset[0] * 100).toFixed(2)} depth, ${(normalOffset[0] * 100).toFixed(2)} normal)`);
+  await page.close();
+}
+
 try {
   browser = await chromium.launch({ args: ["--no-sandbox", ...args] });
   report.chromium = browser.version();
@@ -209,6 +321,41 @@ try {
   await capture(page, "Balanced after exiting Ultra", [600, 960], [600, 960], "balanced");
   await page.locator("#quality").click();
   await capture(page, "Cinematic renders after Balanced", [600, 960], [600, 960], "cinematic");
+
+  // Light and film settings (V1): cascades, the Light cycle and the film toggle under reduced motion.
+  const lighting = () => page.evaluate(() => {
+    const scene = window.valley.player.parent;
+    const cascades = [0, 1, 2].map((i) => scene.getObjectByName(`Sun cascade ${i}`));
+    return {
+      ...window.valley.state.lighting,
+      casters: cascades.map((light) => !!light?.castShadow),
+      oldSunShadow: scene.getObjectByName("Veiled Pass sunlight")?.castShadow ?? null,
+      lightLabel: document.querySelector("#time-of-day").textContent,
+      filmLabel: document.querySelector("#film").textContent,
+    };
+  });
+  const initial = await lighting();
+  assert.deepEqual(initial.casters, [true, true, true]);
+  assert.equal(initial.oldSunShadow, false, "only the cascades cast directional shadows");
+  assert.equal(initial.timeOfDay, "golden-hour");
+  assert.equal(initial.lightLabel, "Light: golden hour");
+  assert.equal(initial.filmLabel, "Film: off");
+  await page.locator("#time-of-day").click();
+  await page.locator("#film").click();
+  // The presentation picks up the look on the next rendered frame.
+  await page.waitForFunction(() => window.valley.state.lighting.grain === true);
+  const toggled = await lighting();
+  assert.equal(toggled.timeOfDay, "dusk");
+  assert.equal(toggled.film, true);
+  assert.equal(toggled.sway, 0, "reduced motion disables the handheld sway");
+  assert.equal(toggled.grain, true, "Cinematic applies grain and vignette");
+  report.lighting = { initial, toggled };
+  await page.locator("#film").click();
+  await page.locator("#time-of-day").click();
+  await page.locator("#time-of-day").click();
+  await page.locator("#time-of-day").click();
+  assert.equal((await lighting()).timeOfDay, "golden-hour");
+  console.log("PASS cascaded sun shadows, Light cycle and film toggle (reduced motion: no sway)");
   await page.close();
 
   const fallback = await browser.newPage({ viewport: { width: 640, height: 360 } });
@@ -233,6 +380,17 @@ try {
   });
   report.withoutHdr = withoutHdr;
   console.log("PASS missing half-float render support uses a directly tone-mapped scene");
+  // Without reduced motion the film toggle sways the view; the setting survives a reload.
+  await fallback.locator("#film").click();
+  await fallback.waitForFunction(() => window.valley.state.lighting.sway === 1);
+  assert.equal(await fallback.evaluate(() => window.valley.state.lighting.grain), false, "no grain without post targets");
+  await fallback.reload();
+  await fallback.waitForFunction(() => window.valley?.state.frames >= 3);
+  assert.deepEqual(await fallback.evaluate(() => ({ film: window.valley.state.lighting.film, sway: window.valley.state.lighting.sway })),
+    { film: true, sway: 1 });
+  console.log("PASS film sway runs without reduced motion and the look setting persists");
+  await fallback.close();
+  await contactShadows();
   assert.deepEqual(report.errors, []);
   report.status = "passed";
 } catch (error) {

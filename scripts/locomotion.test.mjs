@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BODY, LOCOMOTION, landingRetention, stepLocomotion } from "../src/locomotion-physics.js";
+import { BODY, LOCOMOTION, STEP_DOWN, followsGround, landingRetention, stepLocomotion } from "../src/locomotion-physics.js";
 
 const run = (v, input, seconds, dt = 1 / 120) => {
   for (let t = 0; t < seconds; t += dt) stepLocomotion(v, { dt, ...input });
@@ -98,4 +98,32 @@ test("near-reversals still plant and skid", () => {
   const v = { x: 0, z: -7 };
   stepLocomotion(v, { dirX: 0, dirZ: 1, maxSpeed: 7, grounded: true, dt: 1 / 60 });
   assert.ok(Math.abs(v.x) < 1e-9 && v.z > -7 && v.z < -6, "reversal brakes along the line");
+});
+
+test("sprinting downhill or off a short lip stays grounded at any frame rate", () => {
+  // Replays the valley frame: gravity, then snap-or-fall, on a 35% grade with a 0.18 m lip.
+  const ground = z => -.35 * z - (z > 6 ? .18 : 0);
+  for (const [fps, g] of [[60, BODY.g], [30, BODY.g], [30, 20], [20, 20]]) {
+    const dt = 1 / fps;
+    let z = 0, y = 0, vy = 0, grounded = true, flips = 0;
+    while (z < 12) {
+      const wasGrounded = grounded;
+      z += BODY.sprint * dt;
+      vy -= g * dt;
+      y += vy * dt;
+      const floor = ground(z);
+      const snap = followsGround({ wasGrounded, vy, clearance: y - floor, travel: BODY.sprint * dt });
+      if (y <= floor || snap) { y = floor; vy = 0; grounded = true; } else grounded = false;
+      if (grounded !== wasGrounded) flips++;
+    }
+    assert.equal(flips, 0, `${fps} fps, g=${g}: contact flickered`);
+  }
+});
+
+test("step-down never swallows a jump or a real drop", () => {
+  assert.equal(followsGround({ wasGrounded: true, vy: 3, clearance: .05, travel: .1 }), false, "rising");
+  assert.equal(followsGround({ wasGrounded: false, vy: -1, clearance: .05, travel: .1 }), false, "already airborne");
+  assert.equal(followsGround({ wasGrounded: true, vy: 0, clearance: STEP_DOWN.max + .01, travel: 5 }), false, "ledge");
+  assert.equal(followsGround({ wasGrounded: true, vy: 0, clearance: .3, travel: .02 }), false, "walking pace off a knee-high ledge falls");
+  assert.equal(followsGround({ wasGrounded: true, vy: 0, clearance: .1, travel: 0 }), true, "standing settles");
 });

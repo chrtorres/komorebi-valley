@@ -1,7 +1,10 @@
 {
-  "source": "The wandering ronin, valley-warrior version-006 (after references-projects/samurai images (3).jpeg)",
-  "runtimeSha256": "f20df54034659ce1f58f4d634e11352087b70a8fbc750c50cad6e2a77bf6b0d4",
-  "triangles": 49948,
+  "source": "The wandering ronin, komorebi-valley version-013: the version-010 body, face, outfit and skeleton with every animation removed. All motion is code (src/ronin-clips.js and src/warrior-motion.js).",
+  "runtimeSha256": "7d2ff0d3bbf5b4b1a434cd79ad8fe524d0a43d85469e2c7f394ff1f128a305a4",
+  "sourceSha256": "c2e254c2ad9c39b05af95ae6b0de253f7cf321139c133dbc1b447528903e6510",
+  "clips": [],
+  "triangles": 80626,
+  "scale": 1.070472776174863,
   "units": "meters",
   "axes": "+Y up, +Z forward",
   "anatomy": {

@@ -1,4 +1,6 @@
 import { roundedStormBox, stormGroundSurfaces } from "./storm-surfaces.js";
+import { restingSkirt, stepSkirt } from "./warrior-motion.js";
+import { createBoltMesh, forkPath } from "./storm-lightning.js";
 
 /** Campaign visual overlay; no gameplay writes, renderer, DOM or audio.
  * Y-up/+Z-forward. effects are per-update events: reuse the same array to avoid replay.
@@ -6,7 +8,7 @@ import { roundedStormBox, stormGroundSurfaces } from "./storm-surfaces.js";
  * Boss mode controls warnings; numeric phase is stage 1–3. AoE uses boss.origin.
  * Runtime attack.t is preferred; raw action/timer falls back to campaign weapon timings.
  */
-export function createStormEffects(T, scene, player) {
+export function createStormEffects(T, scene, player, { rng = Math.random } = {}) {
   const geometries = new Set(),
     materials = new Set();
   const geometry = (g) => (geometries.add(g), g);
@@ -177,66 +179,103 @@ export function createStormEffects(T, scene, player) {
     tail.rotation.y = angle;
     tails.push(tail);
   }
-  // Two narrow original lightning ribbons: static buffers, uniform-driven motion, no textures.
-  const ribbonGeo = geometry(new T.BufferGeometry()),
-    positions = [],
-    uvs = [],
-    indices = [];
-  for (let i = 0; i <= 160; i++) {
-    const t = i / 160,
-      angle = t * Math.PI * 4.5,
-      radius = 0.9 + 0.2 * Math.sin(t * 13) + 0.06 * Math.sin(t * 127);
-    const y = -0.45 + t * 4.2 + 0.035 * Math.sin(t * 153);
-    for (const edge of [-1, 1]) {
-      const r = radius + edge * 0.095;
-      positions.push(Math.cos(angle) * r, y, Math.sin(angle) * r);
-      uvs.push((edge + 1) / 2, t);
+  // The storm crown: three wide counter-rotating helices, static buffers, uniform-driven motion.
+  const CROWN = [
+    { radius: 2.4, turns: 3.5, low: -0.3, high: 5.5, spin: 1.65, tint: 0x9ad8ff },
+    { radius: 3.1, turns: 2.75, low: 0.2, high: 4.6, spin: -1.15, tint: 0xb9a4ff },
+    { radius: 3.8, turns: 2.0, low: -0.1, high: 3.6, spin: 0.8, tint: 0x7fe6ff },
+  ];
+  function helixGeometry({ radius, turns, low, high }, seed) {
+    const ribbon = geometry(new T.BufferGeometry()),
+      positions = [],
+      uvs = [],
+      indices = [];
+    for (let i = 0; i <= 160; i++) {
+      const t = i / 160,
+        angle = t * Math.PI * 2 * turns + seed,
+        r = radius * (1 + 0.1 * Math.sin(t * 13 + seed) + 0.03 * Math.sin(t * 127));
+      const y = low + t * (high - low) + 0.08 * Math.sin(t * 153 + seed);
+      for (const edge of [-1, 1]) {
+        const w = r + edge * (0.16 + 0.05 * Math.sin(t * 31));
+        positions.push(Math.cos(angle) * w, y, Math.sin(angle) * w);
+        uvs.push((edge + 1) / 2, t);
+      }
+      if (i < 160) {
+        const a = i * 2;
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
     }
-    if (i < 160) {
-      const a = i * 2;
-      indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-    }
+    ribbon.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
+    ribbon.setAttribute("uv", new T.Float32BufferAttribute(uvs, 2));
+    ribbon.setIndex(indices);
+    ribbon.computeBoundingSphere();
+    return ribbon;
   }
-  ribbonGeo.setAttribute(
-    "position",
-    new T.Float32BufferAttribute(positions, 3),
+  const crownMaterials = CROWN.map(({ spin, tint }) =>
+    material(
+      new T.ShaderMaterial({
+        uniforms: {
+          time: { value: 0 },
+          strength: { value: 1 },
+          spin: { value: spin },
+          tint: { value: new T.Color(tint) },
+        },
+        transparent: true,
+        depthWrite: false,
+        side: T.DoubleSide,
+        blending: T.AdditiveBlending,
+        toneMapped: false,
+        vertexShader: `uniform float time; uniform float spin; varying vec2 vUv;
+        void main(){vUv=uv;vec3 p=position;float a=time*spin;
+        p.xz=mat2(cos(a),-sin(a),sin(a),cos(a))*p.xz;
+        float r=length(p.xz);
+        // Wild crackle: radial flares that travel up the coil.
+        float flare=.22*pow(max(0.,sin(p.y*3.1-time*9.0+r)),6.0);
+        p.xz*=1.0+flare*.12;
+        p.x+=.12*sin(p.y*13.0+time*7.0);p.z+=.09*cos(p.y*21.0-time*6.0);
+        p.y+=.06*sin(r*9.0+time*11.0);
+        gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.0);}`,
+        fragmentShader: `uniform float time;uniform float strength;uniform vec3 tint;varying vec2 vUv;
+        void main(){
+          float zig = 0.11 * sin(vUv.y * 119.0 + time * 3.0) + 0.06 * sin(vUv.y * 281.0 + time * 8.0);
+          float d = abs(vUv.x - 0.5 - zig);
+          float core = 1.0 - smoothstep(0.02, 0.09, d);
+          float halo = 1.0 - smoothstep(0.05, 0.42, d);
+          float flow = 0.6 + 0.4 * sin(vUv.y * 37.0 - time * 13.0);
+          float burst = pow(max(0.0, sin(vUv.y * 9.0 - time * 5.0)), 8.0);
+          float ends = smoothstep(0.0, 0.10, vUv.y) * smoothstep(0.0, 0.17, 1.0 - vUv.y);
+          vec3 color = tint * halo * 0.9 + vec3(0.96, 0.93, 1.0) * core * (1.6 + burst * 2.0);
+          gl_FragColor = vec4(color * strength, (halo * 0.26 + core * 0.6) * flow * ends * strength);
+        }`,
+      }),
+    ),
   );
-  ribbonGeo.setAttribute("uv", new T.Float32BufferAttribute(uvs, 2));
-  ribbonGeo.setIndex(indices);
-  ribbonGeo.computeBoundingSphere();
-  const lightningMaterial = material(
-    new T.ShaderMaterial({
-      uniforms: { time: { value: 0 }, strength: { value: 1 } },
-      transparent: true,
-      depthWrite: false,
-      side: T.DoubleSide,
-      blending: T.AdditiveBlending,
-      toneMapped: false,
-      vertexShader: `uniform float time; varying vec2 vUv;
-      void main(){vUv=uv;vec3 p=position;float a=time*1.65;
-      p.xz=mat2(cos(a),-sin(a),sin(a),cos(a))*p.xz;
-      p.x+=.047*sin(p.y*13.0+time*7.0);p.z+=.032*cos(p.y*21.0-time*6.0);
-      gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.0);}`,
-      fragmentShader: `uniform float time;uniform float strength;varying vec2 vUv;
-      void main(){
-        float zig = 0.083 * sin(vUv.y * 119.0) + 0.043 * sin(vUv.y * 281.0 + time * 8.0);
-        float d = abs(vUv.x - 0.5 - zig);
-        float core = 1.0 - smoothstep(0.035, 0.12, d);
-        float halo = 1.0 - smoothstep(0.04, 0.39, d);
-        float flow = 0.73 + 0.27 * sin(vUv.y * 37.0 - time * 11.0);
-        float ends = smoothstep(0.0, 0.10, vUv.y) * smoothstep(0.0, 0.17, 1.0 - vUv.y);
-        vec3 color = mix(vec3(0.14, 0.36, 0.59), vec3(0.56, 0.80, 0.94), core);
-        gl_FragColor = vec4(color, (halo * 0.22 + core * 0.44) * flow * ends * strength);
-      }`,
-    }),
-  );
-  const lightning = group(costume, "StormCyanHelices");
+  const lightning = group(costume, "StormCrown");
   lightning.visible = false;
-  for (let i = 0; i < 2; i++) {
-    const ribbon = mesh(lightning, ribbonGeo, lightningMaterial);
-    ribbon.rotation.y = i * Math.PI;
-    ribbon.position.y = i * 0.12;
-  }
+  CROWN.forEach((spec, i) => {
+    const ribbon = mesh(lightning, helixGeometry(spec, i * 2.1), crownMaterials[i]);
+    ribbon.name = `StormCrownHelix_${i}`;
+    ribbon.frustumCulled = false;
+  });
+  // Forked ground strikes arc from the crown to a ring 4–9 m out; world-space pool of 8.
+  const strikes = group(root, "StormCrownStrikes");
+  const forks = Array.from({ length: 8 }, (_, i) => {
+    const bolt = createBoltMesh(T, 96, { core: "#f6f2ff", glow: "#8fd3ff" });
+    bolt.mesh.name = `StormCrownFork_${i}`;
+    geometries.add(bolt.mesh.geometry);
+    materials.add(bolt.mesh.material);
+    strikes.add(bolt.mesh);
+    return { ...bolt, age: Infinity, life: 0.3 };
+  });
+  // Ground scorch rings for fork landings, plus the ascend shockwave.
+  const scorches = Array.from({ length: 10 }, (_, i) => {
+    const ring = mesh(strikes, g.ring, softEffect(0xc9c2ff, 0.7, ringProfile));
+    ring.name = `StormStrike_${i}`;
+    ring.rotation.x = -Math.PI / 2;
+    ring.visible = false;
+    ring.userData = { age: 0, life: 0, radius: 1, from: 0.2 };
+    return ring;
+  });
   const hand = group(player, "StormWeaponAttachment");
   const weapons = new Map();
   function weapon(name) {
@@ -427,8 +466,8 @@ export function createStormEffects(T, scene, player) {
       color: 0xc9e3e8, transparent: true, opacity: 0.62, depthWrite: false,
     }));
     const shards = [];
-    for (let j = 0; j < 3; j++)
-      shards.push(mesh(node, g.cone, spark, [0, 0, 0], [0.016, 0.093, 0.016]));
+    for (let j = 0; j < 6; j++)
+      shards.push(mesh(node, g.cone, spark, [0, 0, 0], [0.02, 0.12, 0.02]));
     node.visible = false;
     pool.push({
       node,
@@ -448,14 +487,23 @@ export function createStormEffects(T, scene, player) {
     darkClones = new Map(),
     up = new T.Vector3(0, 1, 0),
     delta = new T.Vector3(),
-    lastPos = new T.Vector3();
+    lastPos = new T.Vector3(),
+    crownOrigin = new T.Vector3();
+  let crownClock = 0,
+    forkTimer = 0,
+    reducedNow = false;
   let cursor = 0,
     clock = 0,
     disposed = false,
     wasActive = false,
     hasPosition = false,
     scarfLean = 0,
-    ascendTime = 0;
+    ascendTime = 0,
+    lastYaw = 0,
+    robeSwing = restingSkirt();
+  // The robe tails hang about 0.64 m from the belt: a slower, lighter pendulum than the plates.
+  const ROBE = { omega: Math.sqrt(9.81 / .64), damping: .3, twistOmega: 4.8, twistDamping: .34,
+    twistDrag: 1.8, maxTilt: .6, maxTwist: .5, maxAccel: 25, maxYawRate: 14, substep: 1 / 120 };
   const finite = (n, f = 0) => (Number.isFinite(n) ? n : f);
   const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
   function isOriginalHat(o) {
@@ -515,6 +563,8 @@ export function createStormEffects(T, scene, player) {
       slot.node.visible = false;
       slot.life = 0;
     }
+    for (const f of forks) f.mesh.visible = false;
+    for (const ring of scorches) ring.visible = false;
   }
   function emit(e) {
     if (!e || ![e.x, e.y, e.z].every(Number.isFinite)) return;
@@ -542,6 +592,37 @@ export function createStormEffects(T, scene, player) {
     if (length > 0.001)
       slot.beam.quaternion.setFromUnitVectors(up, delta.normalize());
     slot.ring.material.color.setHex(e.type === "boss-aoe" ? 0xf4a16b : 0x9ed5ea);
+    // Chain lightning also forks along its beam.
+    if (e.type === "chain" && length > 0.001 && !reducedNow)
+      fork([e.x, e.y + 1, e.z], [finite(e.tx, e.x), finite(e.ty, e.y) + 1, finite(e.tz, e.z)], 0.13, 0.11);
+  }
+  function groundAt(x, z, fallback) {
+    const ground = stormGroundSurfaces.get(scene);
+    const y = ground ? ground(x, z) : fallback;
+    return Number.isFinite(y) ? y : fallback;
+  }
+  function fork(from, to, jag = 0.22, width = 0.14) {
+    const slot = forks.reduce((a, b) => (b.age > a.age ? b : a));
+    slot.write(forkPath(rng, from, to, { jag, depth: 4, branches: 2, branchDepth: 3, width, subBranches: 0 }));
+    slot.age = 0;
+    slot.mesh.visible = true;
+  }
+  function scorch(x, y, z, radius, life, from = 0.25) {
+    const ring = scorches.find((r) => !r.visible) ??
+      scorches.reduce((a, b) => (b.userData.age / b.userData.life > a.userData.age / a.userData.life ? b : a));
+    Object.assign(ring.userData, { age: 0, life, radius, from });
+    ring.position.set(x, y + 0.06, z);
+    ring.visible = true;
+  }
+  function groundStrike(origin, angle, distance) {
+    const x = origin.x + Math.cos(angle) * distance, z = origin.z + Math.sin(angle) * distance;
+    const y = groundAt(x, z, origin.y);
+    const crown = CROWN[Math.floor(rng() * CROWN.length)];
+    fork(
+      [origin.x + Math.cos(angle) * crown.radius, origin.y + 2.5 + rng() * 2.5, origin.z + Math.sin(angle) * crown.radius],
+      [x, y, z],
+    );
+    scorch(x, y, z, 1.5 + rng(), 0.35);
   }
   const timings = {
     airLight: [0.08, 0.14, 0.28],
@@ -593,6 +674,7 @@ export function createStormEffects(T, scene, player) {
       wasActive = false;
       hasPosition = false;
       ascendTime = 0;
+      robeSwing = restingSkirt();
       return;
     }
     wasActive = true;
@@ -641,17 +723,56 @@ export function createStormEffects(T, scene, player) {
         hand.rotation.set(-1 + t * 2.3, Math.sin(t * Math.PI), -0.7 + t * 1.4);
     }
     ascendTime = Math.max(0, ascendTime - dt);
+    let ascended = false;
     if (
       Array.isArray(state.effects) &&
       !seen.has(state.effects) &&
       state.effects.some((e) => e?.type === "ascend")
-    )
+    ) {
       ascendTime = 0.65;
+      ascended = true;
+    }
     const spread = Boolean(state.hover || state.airborne || ascendTime > 0);
     lightning.visible = spread;
-    lightningMaterial.uniforms.time.value = clock;
-    lightningMaterial.uniforms.strength.value =
-      state.hover || ascendTime > 0 ? 1 : 0.75;
+    reducedNow = Boolean(state.reduced);
+    // Reduced motion holds the crown in a still, dimmed pose: no forks or shockwave.
+    if (!reducedNow) crownClock += dt;
+    player.getWorldPosition(crownOrigin);
+    const altitude = clamp((crownOrigin.y - groundAt(crownOrigin.x, crownOrigin.z, crownOrigin.y)) / 6, 0, 1);
+    const crownStrength = reducedNow ? 0.45 : (state.hover || ascendTime > 0 ? 1.1 : 0.8) + altitude * 0.5;
+    for (const m of crownMaterials) {
+      m.uniforms.time.value = crownClock;
+      m.uniforms.strength.value = crownStrength;
+    }
+    if (spread && !reducedNow) {
+      if (ascended) {
+        scorch(crownOrigin.x, groundAt(crownOrigin.x, crownOrigin.z, crownOrigin.y), crownOrigin.z, 10, 0.6, 0);
+        for (let i = 0; i < forks.length; i++) groundStrike(crownOrigin, (i / forks.length) * Math.PI * 2 + rng() * 0.4, 4 + rng() * 5);
+        forkTimer = 0.2;
+      }
+      forkTimer -= dt;
+      if ((state.hover || ascendTime > 0) && forkTimer <= 0) {
+        groundStrike(crownOrigin, rng() * Math.PI * 2, 4 + rng() * 5);
+        forkTimer = 0.12 + rng() * 0.23;
+      }
+    }
+    for (const f of forks) {
+      if (!f.mesh.visible) continue;
+      f.age += dt;
+      const p = f.age / f.life;
+      f.mesh.visible = p < 1 && !reducedNow;
+      f.uniforms.reveal.value = Math.min(1, f.age / 0.04);
+      f.uniforms.intensity.value = (1 - p) * (1.4 + Math.exp(-f.age * 20) * 2.5);
+    }
+    for (const ring of scorches) {
+      const u = ring.userData;
+      if (!ring.visible) continue;
+      u.age += dt;
+      const p = clamp(u.age / u.life, 0, 1);
+      ring.visible = p < 1 && !reducedNow;
+      ring.scale.setScalar(Math.max(0.01, u.radius * (u.from + (1 - u.from) * (1 - (1 - p) ** 3))));
+      ring.material.opacity = (1 - p) * 0.75;
+    }
     if (spread && !striking) {
       hand.rotation.set(-0.55, -0.25, -0.9);
       offhand.rotation.set(-0.55, 0.25, 0.9);
@@ -673,8 +794,25 @@ export function createStormEffects(T, scene, player) {
     player.getWorldPosition(delta);
     const speed =
       hasPosition && dt > 0 ? Math.min(12, delta.distanceTo(lastPos) / dt) : 0;
+    // Swing the robe tails with the body's acceleration and turning (see stepSkirt).
+    const yaw = player.rotation.y;
+    if (hasPosition && dt > 0 && delta.distanceTo(lastPos) <= 1.2) {
+      const scale = speed > 0 ? speed / (delta.distanceTo(lastPos) / dt) : 0;
+      stepSkirt(robeSwing, {
+        dt,
+        velX: ((delta.x - lastPos.x) / dt) * scale,
+        velZ: ((delta.z - lastPos.z) / dt) * scale,
+        yawRate: Math.atan2(Math.sin(yaw - lastYaw), Math.cos(yaw - lastYaw)) / dt,
+      }, ROBE);
+    } else robeSwing = restingSkirt();
+    lastYaw = yaw;
     lastPos.copy(delta);
     hasPosition = true;
+    // World hem tilt in the body frame; the tails hang behind, so a backward swing flares
+    // freely while a forward swing is stopped by the legs.
+    const robeForward = robeSwing.x * Math.sin(yaw) + robeSwing.z * Math.cos(yaw);
+    const robeSide = robeSwing.x * Math.cos(yaw) - robeSwing.z * Math.sin(yaw);
+    const robeBack = robeForward < 0 ? -robeForward : -robeForward * .3;
     const target =
       -0.06 -
       speed * 0.025 -
@@ -686,8 +824,10 @@ export function createStormEffects(T, scene, player) {
         (spread ? 0.65 : 0.12) +
         Math.sin(clock * 5 - i * 0.9) * 0.16 +
         speed * 0.025;
-      tail.rotation.x += (target - tail.rotation.x) * (1 - Math.exp(-dt * 9));
-      tail.rotation.z = Math.sin(clock * 4 + i) * 0.12;
+      tail.userData.flare = finite(tail.userData.flare, tail.rotation.x);
+      tail.userData.flare += (target - tail.userData.flare) * (1 - Math.exp(-dt * 9));
+      tail.rotation.x = tail.userData.flare + robeBack;
+      tail.rotation.z = Math.sin(clock * 4 + i) * 0.12 + robeSide - robeSwing.twist * .9;
     });
     if (fittedHood) {
       // Follow the collar as the torso leans and the head counter-rotates.
@@ -766,9 +906,9 @@ export function createStormEffects(T, scene, player) {
         slot.ring.scale.setScalar(slot.radius * (0.3 + 0.7 * p));
         slot.shards.forEach((o, i) =>
           o.position.set(
-            Math.cos(i * 2.1) * p * 0.8,
-            p * 0.8,
-            Math.sin(i * 2.1) * p * 0.8,
+            Math.cos(i * 1.05) * p * 1.6,
+            p * (0.7 + (i % 3) * 0.35),
+            Math.sin(i * 1.05) * p * 1.6,
           ),
         );
         if (p === 1) slot.life = 0;

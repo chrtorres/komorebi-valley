@@ -1,0 +1,84 @@
+/* Journal menu (src/journal.js): a modal sheet over the paused game. */
+#journal {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(ellipse at center, #07100fb8, #050b0ae6);
+  color: #fff3dc;
+}
+#journal[hidden] { display: none; }
+#journal .journal-sheet {
+  display: grid;
+  grid-template-columns: minmax(200px, 270px) 1fr;
+  grid-template-rows: auto 1fr auto;
+  gap: 0 28px;
+  width: min(900px, 92vw);
+  max-height: 86vh;
+  padding: 26px 30px 18px;
+  border: 1px solid #ffe7c244;
+  border-left: 2px solid #e8b56a;
+  background: linear-gradient(180deg, #14201dee, #0b1514f2);
+  box-shadow: 0 24px 80px #000a;
+}
+#journal .journal-head { grid-column: 1 / -1; margin-bottom: 14px; }
+#journal .journal-head small, #journal .journal-detail > small { font: 10px Arial, sans-serif; letter-spacing: .3em; color: #ffcf9a; }
+#journal .journal-head h2 { font: 400 30px Georgia, serif; margin: 6px 0 0; }
+#journal .journal-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+#journal button {
+  font: 13px Arial, sans-serif;
+  background: #ffffff10;
+  color: #fff3dc;
+  border: 1px solid #ffffff22;
+  border-radius: 3px;
+  padding: 10px 14px;
+  text-align: left;
+  cursor: pointer;
+}
+#journal button:hover { background: #ffffff1c; }
+#journal button:focus-visible, #journal button:focus {
+  outline: 2px solid #ffcf8a;
+  outline-offset: 2px;
+  background: #e8b56a26;
+}
+#journal .journal-list button { display: grid; grid-template-columns: 10px 1fr; gap: 2px 10px; align-items: center; }
+#journal .journal-list button i { width: 8px; height: 8px; border-radius: 50%; background: #8a8a80; grid-row: 1 / 3; }
+#journal .journal-list button.active i { background: #ffcf8a; }
+#journal .journal-list button.complete i { background: #9fd3a0; }
+#journal .journal-list button.failed i { background: #e07a6a; }
+#journal .journal-list button em { grid-column: 2; font-style: normal; font-size: 11px; color: #cdbf9f; }
+#journal .journal-list button.current { border-color: #e8b56a; }
+#journal .journal-detail { overflow-y: auto; padding-right: 6px; min-height: 260px; }
+#journal .journal-detail h3 { font: 400 26px Georgia, serif; margin: 8px 0 6px; }
+#journal .journal-summary { font: italic 14px/1.6 Georgia, serif; color: #efe4cf; margin: 0 0 12px; }
+#journal .journal-where, #journal .journal-hint { font: 13px/1.6 Arial, sans-serif; color: #e9e1cf; }
+#journal .journal-steps { list-style: none; padding: 0; margin: 10px 0; font: 14px Arial, sans-serif; }
+#journal .journal-steps li { padding: 4px 0 4px 24px; position: relative; color: #a8a090; }
+#journal .journal-steps li::before { content: "○"; position: absolute; left: 2px; }
+#journal .journal-steps li.done { color: #cfd8c4; }
+#journal .journal-steps li.done::before { content: "✓"; color: #9fd3a0; }
+#journal .journal-steps li.current { color: #fff3dc; }
+#journal .journal-steps li.current::before { content: "▸"; color: #ffcf8a; }
+#journal .journal-steps li.failed { color: #f0b3a8; }
+#journal .journal-steps li.failed::before { content: "✕"; color: #e07a6a; }
+#journal .journal-stats { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 2px 24px; margin: 12px 0; }
+#journal .journal-stats dt { grid-row: 1; font: 10px Arial, sans-serif; letter-spacing: .22em; color: #d9c7a5; text-transform: uppercase; }
+#journal .journal-stats dd { grid-row: 2; margin: 0; font: 20px Georgia, serif; }
+#journal .journal-entries h4 { font: 10px Arial, sans-serif; letter-spacing: .3em; color: #ffcf9a; text-transform: uppercase; margin: 16px 0 6px; }
+#journal .journal-entry { border-left: 2px solid #ffffff33; padding: 2px 0 2px 12px; margin-bottom: 10px; }
+#journal .journal-entry p { margin: 2px 0 0; font: 13px/1.55 Georgia, serif; color: #e9e1cf; }
+#journal .journal-actions, #journal .journal-choice { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+#journal .journal-choice p { flex-basis: 100%; margin: 0; font: 13px Arial, sans-serif; }
+#journal .journal-help {
+  grid-column: 1 / -1;
+  margin-top: 14px;
+  font: 11px Arial, sans-serif;
+  color: #b9ae96;
+  letter-spacing: .04em;
+}
+#mission-tracker.failed { border-left-color: #e07a6a; }
+body.journal-open #mission-tracker, body.journal-open #mission-marker { opacity: 0 !important; }
+@media (max-width: 700px) {
+  #journal .journal-sheet { grid-template-columns: 1fr; max-height: 92vh; overflow-y: auto; }
+}

@@ -1,0 +1,19 @@
+{
+  "build": "f68e97a",
+  "madeAt": "2026-12-02T03:25:52.942Z",
+  "position": [
+    9.062067835018563,
+    1.7140357428086124,
+    42.206261729359476
+  ],
+  "lit": [
+    0
+  ],
+  "storage": {
+    "komorebi.combat-arts.v1": "{\"version\":1,\"stance\":\"blade\",\"defeatedIds\":[]}",
+    "komorebi.combat.v1": "{\"version\":1,\"health\":100,\"stamina\":100,\"defeatedIds\":[]}",
+    "komorebi.journey.v1": "{\"version\":1,\"position\":[9.062067835018563,1.7140357428086124,42.206261729359476],\"lit\":[0],\"yaw\":0.1546680067495931,\"pitch\":0.2718843500637625}",
+    "komorebi.look.v1": "{\"version\":1,\"timeOfDay\":\"golden-hour\",\"film\":false}",
+    "komorebi.missions.v2": "{\"version\":2,\"tracked\":null,\"missions\":{\"ridge-signal\":{\"status\":\"inactive\",\"objective\":null,\"path\":[],\"time\":0,\"objectiveTime\":0,\"best\":0,\"runs\":0,\"completed\":false,\"failures\":0,\"failure\":null,\"stats\":{\"wallRuns\":0,\"mantles\":0},\"choices\":{},\"flags\":{},\"rewards\":[]}}}"
+  }
+}

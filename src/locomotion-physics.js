@@ -172,6 +172,18 @@ function driveStep(velocity, input, tuning) {
   return velocity;
 }
 
+// Ground contact while running: a planted foot follows terrain that falls away under it
+// instead of leaving the ground each frame. The tolerance grows with the distance covered
+// this step (a 45° grade drops one metre per metre travelled) on top of a stair-height
+// base, so sprinting downhill or over small lips stays grounded at any frame rate. Larger drops are a real fall.
+export const STEP_DOWN = Object.freeze({ base: .2, grade: 1, max: .45 });
+
+/** True when a body that was grounded should stay glued to ground `clearance` m below. */
+export function followsGround({ wasGrounded, vy, clearance, travel = 0 }, tuning = STEP_DOWN) {
+  if (!wasGrounded || vy > 0 || !(clearance >= 0)) return false;
+  return clearance <= Math.min(tuning.max, tuning.base + Math.max(0, travel) * tuning.grade);
+}
+
 /** Fraction of horizontal speed kept on touchdown; hard landings absorb more. */
 export function landingRetention(fallSpeed, tuning = LOCOMOTION) {
   const impact = Math.max(0, -fallSpeed);

@@ -1,44 +1,56 @@
-// Mission: 狼煙 The Ridge Signal.
+// Mission runtime: plays the data-defined missions (src/missions/) in the Veiled Pass.
 //
-// One complete playable mission in the Veiled Pass, started from the watch marker:
-//   1 reach the ruined cloister, 2 free-run the stone posts, 3 wall-run onto the shrine
-//   roof, 4 light the signal beacon on the ridge, 5 defeat the Hollow General.
-// Progress (stage, timer, best time, completion) saves to its own storage key, separate
-// from the journey and duel saves. Presentation only reads gameplay state, except for
-// waking/sleeping the dormant mission enemy through the combat core API.
+// The engine (src/missions/engine.js) owns the rules and the saved record; this module owns what
+// the player sees and touches: the objective tracker, the world waypoint (a light column plus an
+// edge-clamped screen marker), the mission cards, and the adapter that resolves the names a
+// definition uses (post:<n>, roof, beacon, enemy:<id>) against the live course and combat state.
+// Presentation only reads gameplay state, except for waking/sleeping dormant mission enemies
+// through the combat core API.
 
-export const MISSION_KEY = "komorebi-mission-v1";
-export const GENERAL_ID = "hollow-general";
-export const STAGES = [
-  null,
-  { title: "Reach the ruined cloister", hint: "Follow the lantern path south past the second gate. The stone posts stand west of the path behind the shrine." },
-  { title: "Free-run the stone posts", hint: "Jump from post to post. Hold toward a ledge you fall short of to catch it and pull yourself up." },
-  { title: "Reach the shrine roof", hint: "Jump north from the last post and pull onto the eave, or sprint beside the cloister wall, run it and kick off north." },
-  { title: "Light the signal beacon", hint: "Climb the roof to the ridge. E / X lights the brazier." },
-  { title: "Defeat the Hollow General", hint: "It wakes in the open field south of the cloister. Guard (Q / LT) just before its blows land to parry, then strike." },
-];
+import { createMissionEngine } from "./missions/engine.js";
+import { RIDGE_SIGNAL } from "./missions/ridge-signal.js";
+import { MISSION_SAVE, readMissions } from "./mission-save.js";
 
-export function readMission(storage) {
-  try {
-    const data = JSON.parse(storage.getItem(MISSION_KEY) || "null");
-    if (data?.version === 1 && Number.isInteger(data.stage) && data.stage >= 0 && data.stage <= 6)
-      return { stage: data.stage, time: Number(data.time) || 0, best: Number(data.best) || 0, completed: !!data.completed, runs: Number(data.runs) || 0 };
-  } catch {}
-  return { stage: 0, time: 0, best: 0, completed: false, runs: 0 };
+export { MISSION_SAVE, MISSION_KEY, LEGACY_MISSION_KEY, readMissions } from "./mission-save.js";
+export const MISSIONS = [RIDGE_SIGNAL];
+
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+/** Resolves the target names mission data uses against the live course and combat state. */
+export function createWorldView({ course, combat }) {
+  return (player, grounded, events, combatState) => ({
+    player: player.position, grounded, events, combat: combatState,
+    onRoof: (x, y, z) => course.onRoof(x, y, z),
+    target(name) {
+      const [kind, arg] = name.split(":");
+      if (kind === "post") {
+        const s = course.posts[Number(arg)];
+        return s ? { x: s.cx, y: s.top, z: s.cz, top: s.top, r: s.r } : null;
+      }
+      if (kind === "roof") return { x: course.roofSpot.x, y: course.hallY + 4.6, z: course.roofSpot.z };
+      if (kind === "beacon") return course.beacon;
+      if (kind === "enemy") {
+        const e = combatState?.enemies?.find((x) => x.id === arg);
+        return e ? { x: e.x, y: e.y, z: e.z, alive: e.health > 0 } : null;
+      }
+      return null;
+    },
+  });
 }
 
-export function createMission({ T, root, camera, storage, course, combat, notice }) {
-  let state = readMission(storage);
-  let stats = { wallRuns: 0, mantles: 0 };
-  const persist = () => {
-    try { storage.setItem(MISSION_KEY, JSON.stringify({ version: 1, ...state })); return true; } catch { return false; }
-  };
+export function createMission({ T, root, camera, storage, course, combat, notice, missions = MISSIONS }) {
+  const stored = readMissions(storage);
+  // Records for missions this build does not define are written back untouched.
+  const foreign = Object.fromEntries(Object.entries(stored.missions).filter(([id]) => !missions.some((d) => d.id === id)));
+  const view = createWorldView({ course, combat });
+  let stats = null;
+  let lastEnv = { events: [], combatState: null };
 
   // ---------------------------------------------------------------- HUD
   const tracker = document.createElement("section");
   tracker.id = "mission-tracker";
   tracker.setAttribute("aria-live", "polite");
-  tracker.innerHTML = `<small>狼煙 · THE RIDGE SIGNAL</small><h3></h3><p></p><span class="mission-step"></span>`;
+  tracker.innerHTML = `<small></small><h3></h3><p></p><span class="mission-step"></span>`;
   root.append(tracker);
   const marker = document.createElement("div");
   marker.id = "mission-marker";
@@ -78,47 +90,65 @@ export function createMission({ T, root, camera, storage, course, combat, notice
     cardTimer = rows.length ? 9 : 4.2;
   }
 
-  // The tracker's aria-live region announces each objective; no duplicate bottom notice.
-  function setStage(stage) {
-    state.stage = stage;
-    persist();
-    if (stage >= 1 && stage <= 5) {
-      tracker.querySelector("h3").textContent = STAGES[stage].title;
-      tracker.querySelector("p").textContent = STAGES[stage].hint;
-      tracker.querySelector(".mission-step").textContent = `Objective ${stage} of 5`;
-      tracker.classList.remove("pulse");
-      void tracker.offsetWidth;
-      tracker.classList.add("pulse");
-    }
-    tracker.classList.toggle("active", stage >= 1 && stage <= 5);
-    if (stage === 5) combat.core.awaken(GENERAL_ID);
-    if (stage !== 5 && stage !== 6) combat.core.sleep?.(GENERAL_ID);
-  }
+  // ---------------------------------------------------------------- engine
+  const effects = {
+    run(action, { record, silent }) {
+      switch (action.do) {
+        case "card": {
+          if (silent) return;
+          const rows = (action.rows ?? []).map((row) => {
+            const [kind, key] = row.from.split(":");
+            const value = kind === "stat" ? record.stats[key] ?? 0 : record[kind];
+            return [row.label, row.format === "clock" ? clock(value) : value];
+          });
+          showCard(action.kicker, action.title, action.line, rows);
+          break;
+        }
+        case "beacon": course.setBeacon(action.lit); break;
+        case "awaken": combat.core.awaken(action.enemy); break;
+        case "sleep": combat.core.sleep?.(action.enemy); break;
+        case "reward": notice?.(`Journal updated · ${action.reward.title}`); break;
+        case "notice": notice?.(action.text); break;
+        default: throw new Error(`Unknown mission action: ${action.do}`);
+      }
+    },
+  };
+  let saveOk = true;
+  const persist = () => {
+    saveOk = MISSION_SAVE.write(storage, { tracked: engine.state.tracked, missions: { ...foreign, ...engine.state.missions } });
+    return saveOk;
+  };
+  const changed = new Set();
+  const engine = createMissionEngine({
+    missions, records: stored, effects, persist,
+    onEvent(event) { renderTracker(event.type === "enter" || event.type === "start" || event.type === "track"); changed.forEach((fn) => fn(event)); },
+  });
 
-  function start() {
-    stats = { wallRuns: 0, mantles: 0 };
-    state.time = 0;
-    state.runs += 1;
-    course.setBeacon(false);
-    showCard("MISSION", "狼煙 The Ridge Signal", "The spirits doused the ridge beacon. Light it before the pass goes dark.");
-    setStage(1);
-  }
-
-  function complete() {
-    state.completed = true;
-    state.best = state.best ? Math.min(state.best, state.time) : state.time;
-    const t = state.time;
-    const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-    showCard("MISSION COMPLETE", "The Ridge Signal", "The beacon burns. Every watchtower in the valley can see it.", [
-      ["Time", fmt(t)], ["Best", fmt(state.best)], ["Wall-runs", stats.wallRuns], ["Ledges taken", stats.mantles],
-    ]);
-    setStage(6);
+  function renderTracker(pulse = false) {
+    const id = engine.state.tracked, r = id ? engine.record(id) : null;
+    const showing = !!r && (r.status === "active" || r.status === "failed");
+    tracker.classList.toggle("active", showing);
+    tracker.classList.toggle("failed", r?.status === "failed");
+    if (!showing) return;
+    const d = engine.def(id);
+    const o = d.objectives.find((x) => x.id === (r.status === "failed" ? r.failure.objective : r.objective));
+    tracker.querySelector("small").textContent = `${d.kanji ? `${d.kanji} · ` : ""}${d.title.toUpperCase()}`;
+    tracker.querySelector("h3").textContent = o.title;
+    tracker.querySelector("p").textContent = r.status === "failed"
+      ? `Failed: ${r.failure.reason}. Open the journal to retry.`
+      : o.hint;
+    tracker.querySelector(".mission-step").textContent = r.status === "failed"
+      ? "Mission failed"
+      : `Objective ${d.objectives.indexOf(o) + 1} of ${d.objectives.length}`;
+    if (!pulse) return;
+    tracker.classList.remove("pulse");
+    void tracker.offsetWidth;
+    tracker.classList.add("pulse");
   }
 
   // Resume: an in-progress mission continues where it was saved.
-  if (state.stage >= 1 && state.stage <= 5) setStage(state.stage);
-  if (state.stage >= 5) course.setBeacon(true);
-  if (state.stage === 6) course.setBeacon(true);
+  engine.resume();
+  renderTracker(true);
 
   const projected = new T.Vector3();
   function waypoint(target, dt, time) {
@@ -141,73 +171,55 @@ export function createMission({ T, root, camera, storage, course, combat, notice
     marker.querySelector("b").textContent = `${Math.round(d)} m`;
   }
 
+  const trackedActive = () => {
+    const id = engine.state.tracked;
+    return id && engine.record(id).status === "active" ? id : null;
+  };
+  const primary = () => engine.state.tracked ?? engine.defs.keys().next().value;
+
   return {
-    get state() { return { ...state, stats: { ...stats } }; },
-    get active() { return state.stage >= 1 && state.stage <= 5; },
+    engine,
+    defs: engine.defs,
+    /** Legacy-shaped view of the tracked mission (stage 0 = not started, N = Nth objective, last + 1 = done). */
+    get state() {
+      const id = primary(), r = engine.record(id);
+      return {
+        id, status: r.status, objective: r.objective, stage: engine.stageOf(id),
+        time: r.time, best: r.best, completed: r.completed, runs: r.runs, failures: r.failures,
+        stats: { ...r.stats },
+        missions: Object.fromEntries([...engine.defs.keys()].map((k) => [k, { status: engine.record(k).status, stage: engine.stageOf(k) }])),
+      };
+    },
+    get active() { return engine.activeIds.length > 0; },
     /** Mission beats (cards) frame the shot with the cinematic letterbox. */
     get cinematic() { return cardTimer > 0; },
-    /** The watch marker offers the mission; returns true when it handled the interaction. */
-    offer() {
-      if (state.stage >= 1 && state.stage <= 5) return false;
-      start();
-      return true;
-    },
-    restart() { start(); },
-    /** Interact on the ridge lights the beacon. Returns true when consumed. */
+    /** The watch marker offers its mission; returns true when it started one. */
+    offer(giver = "watch-marker") { return engine.offer(giver) !== null; },
+    restart() { engine.start(primary()); },
+    /** Interact press: an objective's interact trigger consumes it. Returns true when consumed. */
     interact(player, grounded) {
-      if (state.stage !== 4 || !grounded) return false;
-      const b = course.beacon;
-      if (Math.hypot(player.position.x - b.x, player.position.z - b.z) > 1.8 || player.position.y < b.y - 1.2) return false;
-      course.setBeacon(true);
-      showCard("THE BEACON BURNS", "Something stirs below", "The fire's light falls on the courtyard. A general of the old watch rises to answer it.");
-      setStage(5);
-      return true;
+      return engine.interact(view(player, grounded, lastEnv.events, lastEnv.combatState));
     },
-    nearBeacon(player) {
-      const b = course.beacon;
-      return state.stage === 4 && Math.hypot(player.position.x - b.x, player.position.z - b.z) <= 1.8 && player.position.y > b.y - 1.2;
+    /** Prompt text when an interact objective is within reach, else null. */
+    prompt(player, grounded) {
+      return engine.prompt(view(player, grounded, lastEnv.events, lastEnv.combatState));
     },
-    record(event) { if (event in stats) stats[event] += 1; },
+    record(event) { engine.recordEvent(event); },
     update(dt, time, { player, grounded, events, combatState }) {
+      lastEnv = { events, combatState };
       if (cardTimer > 0) {
         cardTimer -= dt;
         if (cardTimer <= 0) card.classList.remove("show");
       }
-      if (!this.active) { waypoint(null, dt, time); return; }
-      state.time += dt;
-      const p = player.position;
-      const onTop = (s) => grounded && Math.abs(p.y - s.top) < .12 && Math.hypot(p.x - s.cx, p.z - s.cz) <= s.r + .05;
-      let target = null;
-      switch (state.stage) {
-        case 1: {
-          const s = course.posts[0];
-          target = { x: s.cx, y: s.top, z: s.cz };
-          if (Math.hypot(p.x - s.cx, p.z - s.cz) < 3.2) setStage(2);
-          break;
-        }
-        case 2: {
-          const next = course.posts.find((s) => p.y < s.top - .2) ?? course.posts[2];
-          target = { x: next.cx, y: next.top, z: next.cz };
-          if (onTop(course.posts[2])) setStage(3);
-          break;
-        }
-        case 3:
-          target = { x: course.roofSpot.x, y: course.hallY + 4.6, z: course.roofSpot.z };
-          if (grounded && course.onRoof(p.x, p.y, p.z)) setStage(4);
-          break;
-        case 4:
-          target = { x: course.beacon.x, y: course.beacon.y, z: course.beacon.z };
-          break;
-        case 5: {
-          const general = combatState?.enemies?.find((e) => e.id === GENERAL_ID);
-          if (general && general.health > 0) target = { x: general.x, y: general.y + 2.4, z: general.z };
-          if (events?.some((e) => e.type === "enemyDefeated" && e.id === GENERAL_ID) ||
-              combatState?.defeatedIds?.includes(GENERAL_ID)) complete();
-          break;
-        }
-      }
-      waypoint(target, dt, time);
+      engine.update(dt, view(player, grounded, events, combatState));
+      const id = trackedActive();
+      waypoint(id ? engine.waypoint(id, view(player, grounded, events, combatState)) : null, dt, time);
     },
+    /** Subscribe to engine events (start, enter, complete, fail, retry, ...). */
+    onChange(fn) { changed.add(fn); return () => changed.delete(fn); },
+    renderTracker,
+    save() { return persist(); },
+    get saveOk() { return saveOk; },
     attachScene(scene) { scene.add(beam); },
   };
 }

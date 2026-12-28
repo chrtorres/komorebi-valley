@@ -3,6 +3,9 @@
 // deterministic gameplay contracts in combat-core / storm-campaign stay intact.
 // The single exception is `timeScale`, a hit-stop the frame loop may apply.
 
+import { createLightningField } from "./storm-lightning.js";
+import { stormGroundSurfaces } from "./storm-surfaces.js";
+
 const PEAK = { x: 60, z: -560, radius: 400, height: 330 };
 
 /** Snow-capped stratovolcano silhouette rising out of the far mist. */
@@ -32,6 +35,7 @@ function createPeak(T) {
     uniforms: {
       sun: { value: new T.Vector3(-31, 33, 62).normalize() },
       haze: { value: new T.Color("#c8d9e6") },
+      sunColor: { value: new T.Vector3(1.0, 0.88, 0.74) },
       night: { value: 0 },
       flash: { value: 0 },
     },
@@ -45,7 +49,7 @@ function createPeak(T) {
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: `
-      uniform vec3 sun; uniform vec3 haze; uniform float night; uniform float flash;
+      uniform vec3 sun; uniform vec3 haze; uniform vec3 sunColor; uniform float night; uniform float flash;
       varying vec3 vNormal; varying vec3 vLocal; varying float vDepth;
       float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
       float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
@@ -60,7 +64,7 @@ function createPeak(T) {
         vec3 albedo = mix(rock, vec3(0.80, 0.84, 0.92), snow);
         float diffuse = max(dot(normalize(vNormal), sun), 0.0);
         vec3 sky = vec3(0.55, 0.68, 0.86);
-        vec3 lit = albedo * (sky * 0.5 + vec3(1.0, 0.88, 0.74) * diffuse * 0.75);
+        vec3 lit = albedo * (sky * 0.5 + sunColor * diffuse * 0.75);
         // Aerial perspective: base dissolves into the valley haze, summit stays crisp.
         float air = clamp(0.78 - t * 0.62, 0.2, 0.78);
         vec3 color = mix(lit, haze, air);
@@ -348,9 +352,19 @@ export function createPolish(T, { scene, camera, world, root }) {
   });
 
   // Storm lightning: one shadowless key light and a screen flash shared by sky and rain.
-  const bolt = new T.DirectionalLight("#bcd4ff", 0);
+  const bolt = new T.DirectionalLight("#d4ccff", 0);
   bolt.position.set(20, 60, -30);
   scene.add(bolt);
+  scene.add(bolt.target);
+  // Visible forked strikes all around the player; the Storm terrain decides where they land.
+  const sky = createLightningField(T, scene, {
+    ground: (x, z) => {
+      const y = (stormGroundSurfaces.get(scene) ?? world.height)(x, z);
+      return Number.isFinite(y) ? y : world.height(x, z);
+    },
+  });
+  sky.visible = false;
+  let pending = [], lastStrikeFlash = -Infinity;
 
   const overlay = document.createElement("div");
   overlay.id = "feel-overlay";
@@ -359,7 +373,7 @@ export function createPolish(T, { scene, camera, world, root }) {
   letterbox.id = "letterbox";
   root.append(letterbox);
 
-  let shake = 0, timeScale = 1, hitStop = 0, flashValue = 0, nextBolt = 4, boltTime = -1, wasStorm = false;
+  let shake = 0, timeScale = 1, hitStop = 0, flashValue = 0, nextBolt = 4, wasStorm = false;
   let tint = "255,255,255";
   const shakeOffset = new T.Vector3();
 
@@ -383,6 +397,18 @@ export function createPolish(T, { scene, camera, world, root }) {
 
   return {
     get timeScale() { return timeScale; },
+    /**
+     * Time-of-day light on the hero peak. The peak's sun is mirrored across the view axis (as
+     * authored) so the camera-facing flank stays lit; colour follows the preset's sun at the
+     * authored 0.88 brightness and the haze follows the valley fog.
+     */
+    setDaylight({ direction, sunColor, haze }) {
+      const uniforms = peak.material.uniforms;
+      uniforms.sun.value.set(direction[0], Math.max(direction[1], 0.08), -direction[2]).normalize();
+      const peakSun = sunColor.map((c) => c * 0.88 / Math.max(...sunColor));
+      uniforms.sunColor.value.set(...peakSun);
+      uniforms.haze.value.set(haze);
+    },
     /** Call after camera placement, before rendering. */
     update(dt, time, { player, stormActive, events = [], reduced = false, cinematic = 0 }) {
       feel(events, reduced);
@@ -419,29 +445,51 @@ export function createPolish(T, { scene, camera, world, root }) {
       }
 
       // Storm weather: rain, periodic lightning and a darkened hero peak.
-      if (stormActive !== wasStorm) { wasStorm = stormActive; nextBolt = time + 3; }
+      if (stormActive !== wasStorm) { wasStorm = stormActive; nextBolt = time + 1.5; pending = []; }
       rain.lines.visible = stormActive;
+      sky.visible = stormActive && !reduced;
       peak.material.uniforms.night.value = stormActive ? 1 : 0;
       let boltLevel = 0;
       if (stormActive) {
         rain.uniforms.time.value = time;
         rain.uniforms.focus.value.copy(camera.position);
-        if (!reduced && time >= nextBolt) { boltTime = time; nextBolt = time + 5 + Math.random() * 9; }
-        const since = time - boltTime;
-        if (boltTime >= 0 && since < 0.7) {
-          // Double-strike envelope, the way real lightning re-strikes its channel.
-          boltLevel = Math.exp(-since * 14) + (since > 0.16 ? Math.exp(-(since - 0.16) * 10) * 0.7 : 0);
+        if (!reduced && time >= nextBolt) {
+          // A quarter of strikes arrive as a 2–4 bolt cluster; some race cloud to cloud overhead.
+          const cluster = Math.random() < 0.25 ? 2 + Math.floor(Math.random() * 3) : 1;
+          for (let i = 0; i < cluster; i++) pending.push({ at: time + i * (0.08 + Math.random() * 0.35), cloud: Math.random() < 0.18 });
+          nextBolt = time + 1.2 + Math.random() * 3.3;
+        }
+        if (reduced) pending = [];
+        for (const p of pending) {
+          if (time < p.at) continue;
+          const hit = sky.strike(player.position.x, player.position.z, { cloud: p.cloud });
+          // A close ground strike lands like a blast: hard white-violet flash and a jolt.
+          // Photosensitivity: at most one full-screen strike flash every 0.34 s.
+          if (!hit.cloud && hit.distance < 32 && time - lastStrikeFlash >= 0.34) {
+            lastStrikeFlash = time;
+            const near = 1 - (hit.distance - 15) / 17;
+            flash(0.4 + near * 0.45, "222,214,255");
+            shake = Math.max(shake, 0.1 + near * 0.16);
+          }
+          p.done = true;
+        }
+        pending = pending.filter((p) => !p.done);
+        const field = sky.update(dt);
+        boltLevel = field.level;
+        if (field.strike) {
+          bolt.target.position.set(field.strike.x, field.strike.y, field.strike.z);
+          bolt.position.set(field.strike.x * 0.6 + player.position.x * 0.4, field.strike.y + 70, field.strike.z * 0.6 + player.position.z * 0.4);
         }
       }
-      bolt.intensity = boltLevel * 5.5;
+      bolt.intensity = boltLevel * 7;
       rain.uniforms.flash.value = boltLevel;
       peak.material.uniforms.flash.value = boltLevel;
 
       flashValue = Math.max(0, flashValue - dt * 2.6);
-      const sky = stormActive ? boltLevel * 0.22 : 0;
-      overlay.style.background = flashValue > sky
+      const skyTint = stormActive ? boltLevel * 0.24 : 0;
+      overlay.style.background = flashValue > skyTint
         ? `radial-gradient(ellipse at center, rgba(${tint},${(flashValue * 0.25).toFixed(3)}) 0%, rgba(${tint},${(flashValue * 0.55).toFixed(3)}) 100%)`
-        : sky > 0.005 ? `rgba(190,210,255,${sky.toFixed(3)})` : "transparent";
+        : skyTint > 0.005 ? `rgba(200,195,255,${skyTint.toFixed(3)})` : "transparent";
       letterbox.classList.toggle("on", cinematic > 0.5);
 
       // Trauma-style shake: squared falloff keeps light hits subtle.

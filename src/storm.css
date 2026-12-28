@@ -5,6 +5,12 @@
   bottom: 1rem;
   width: min(30rem, calc(100vw - 2rem));
   text-align: right;
+  /* The box is wider than what it shows; it must not cover the footer buttons beside it
+     (the Journal button widened that row under the box). Only the visible parts take clicks. */
+  pointer-events: none;
+}
+#storm-hud > * {
+  pointer-events: auto;
 }
 #storm-status,
 #storm-menu {
@@ -29,6 +35,10 @@
 #storm-status .storm-controls {
   font-size: 0.72rem;
   color: #c0dde8;
+}
+#storm-tutorial {
+  margin-top: 0.55rem;
+  font-size: 0.72rem;
 }
 #storm-menu {
   position: fixed;

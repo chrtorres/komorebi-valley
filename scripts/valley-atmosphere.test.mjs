@@ -7,6 +7,7 @@ import { enhanceAtmosphere } from "../src/valley-atmosphere.js";
 const T = await import(process.env.THREE_MODULE_URL || "three");
 const digest = (texture) =>
   createHash("sha256").update(texture.image.data).digest("hex");
+
 function fixture() {
   const scene = new T.Scene();
   const sun = new T.DirectionalLight("#ffdda2", 3.3);
@@ -37,33 +38,54 @@ function fixture() {
   return { scene, terrain, unrelated, rock, world: { height: () => 0 } };
 }
 
-test("procedural terrain color, normal and roughness textures are deterministic", () => {
+/** Runs the terrain material's onBeforeCompile hook against a stub shader to expose uniforms. */
+function compileTerrain(scene) {
+  const mesh = scene.children.find(
+    (object) => object.isMesh && object.material?.userData?.surfaceKind === "terrain",
+  );
+  assert(mesh, "terrain mesh missing");
+  const shader = {
+    uniforms: {},
+    vertexShader: "#include <common>\n#include <worldpos_vertex>",
+    fragmentShader: [
+      "#include <common>",
+      "#include <color_fragment>",
+      "#include <roughnessmap_fragment>",
+      "#include <normal_fragment_maps>",
+      "#include <tonemapping_fragment>",
+      "#include <fog_fragment>",
+    ].join("\n"),
+  };
+  mesh.material.onBeforeCompile(shader, {});
+  return { mesh, shader };
+}
+
+test("variation DataTexture is deterministic across atmospheres", () => {
   const a = fixture(),
     b = fixture();
   enhanceAtmosphere(T, a.scene, a.world);
   enhanceAtmosphere(T, b.scene, b.world);
-  for (const [left, right] of [
-    [a.terrain.material.map, b.terrain.material.map],
-    [a.terrain.material.normalMap, b.terrain.material.normalMap],
-    [a.terrain.material.roughnessMap, b.terrain.material.roughnessMap],
-  ]) {
-    assert(left.isDataTexture);
-    assert.equal(digest(left), digest(right));
-    assert.equal(left.image.data.length, 256 * 256 * 4);
-  }
+  const left = compileTerrain(a.scene).shader.uniforms.valleyVariation.value;
+  const right = compileTerrain(b.scene).shader.uniforms.valleyVariation.value;
+  assert(left.isDataTexture);
+  assert.equal(digest(left), digest(right));
+  assert.equal(left.image.data.length, 256 * 256 * 4);
 });
 
-test("terrain detail preserves unrelated materials and geometry", () => {
+test("terrain surface detail preserves unrelated materials and geometry", () => {
   const f = fixture();
   const unrelated = f.unrelated.material,
     rock = f.rock.material;
   const terrainGeometry = f.terrain.geometry;
-  enhanceAtmosphere(T, f.scene, f.world);
-  assert(f.terrain.material.map.isDataTexture);
+  const sky = enhanceAtmosphere(T, f.scene, f.world);
+  assert.equal(f.terrain.material.userData.surfaceKind, "terrain");
+  assert.equal(f.terrain.material.map, null);
+  assert.equal(f.terrain.material.surfaceTextures.length, 8);
   assert.equal(f.unrelated.material, unrelated);
   assert.equal(f.rock.material, rock);
   assert.equal(f.terrain.geometry, terrainGeometry);
-
+  assert.equal(typeof sky.userData.surfaces.kitMaterial, "function");
+  assert.equal(sky.userData.surfaces.uniforms.surfReady.value, 0);
 });
 
 test("repeated enhancement returns the same API and exactly one sky", () => {
@@ -97,4 +119,16 @@ test("sky uniforms contain finite components", () => {
 
 test("missing world height contract is rejected", () => {
   assert.throws(() => enhanceAtmosphere(T, new T.Scene(), {}), TypeError);
+});
+
+test("terrain program injects the four-layer surface samplers", () => {
+  const f = fixture();
+  enhanceAtmosphere(T, f.scene, f.world);
+  const { shader } = compileTerrain(f.scene);
+  assert(shader.uniforms.sGrassA?.value);
+  assert(shader.uniforms.sMudN?.value);
+  assert(shader.uniforms.surfPond?.value);
+  assert(shader.uniforms.surfBrook?.value);
+  assert.match(shader.fragmentShader, /SURF_TERRAIN|sGrassA/);
+  assert.match(shader.fragmentShader, /surfAlbedoTap/);
 });

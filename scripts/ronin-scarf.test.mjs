@@ -54,9 +54,12 @@ function deepest(scene, frames) {
   return worst;
 }
 
-test("the body profile follows the measured cape, robe and collar", () => {
-  assert.ok(bodyProfile(1.2).back > .25, "cape back with clearance");
-  assert.ok(bodyProfile(1.44).back < .15, "narrow collar");
+test("the body profile follows the measured slim kimono, collar and head", () => {
+  const back = bodyProfile(1.2).back;
+  assert.ok(back > .14 && back < .17, `kimono back sits close to the body (${back.toFixed(3)})`);
+  assert.ok(bodyProfile(1.41).back < .15, "narrow collar");
+  assert.ok(bodyProfile(1.55).back > bodyProfile(1.41).back, "the head and hair stand behind the collar");
+  assert.ok(bodyProfile(1.55, .016).back < bodyProfile(1.55).back, "hair lies closer than silk");
   assert.equal(bodyProfile(1.7), null);
   const p = { x: 0, y: 1.2, z: -.1 };
   assert.ok(pushOutOfBody(p));
@@ -64,7 +67,7 @@ test("the body profile follows the measured cape, robe and collar", () => {
   // A particle that tunnels from behind to the chest exits behind, not through the front.
   const q = { x: 0, y: 1.2, z: .05 };
   pushOutOfBody(q, .02, -.4);
-  assert.ok(q.z < -.2);
+  assert.ok(q.z < -.13, "exits behind the back");
 });
 
 test("scarf tails stay outside the body while running, leaning, banking and turning", () => {

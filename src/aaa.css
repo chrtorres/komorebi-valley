@@ -115,6 +115,13 @@ body.storm-mode #app::before {
   color: #fff0d8;
   animation: pulse 2.4s 1.6s infinite ease-in-out both;
 }
+#title-card .title-tutorial {
+  margin-top: 1.4vh;
+  font-size: 11px;
+  letter-spacing: .12em;
+  color: #d8cdbb;
+  animation: rise 1.8s .9s both cubic-bezier(.2, .7, .2, 1);
+}
 #title-card .title-mon {
   justify-self: center;
   width: 54px;

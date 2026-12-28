@@ -1,3 +1,10 @@
+import { SKY_FUNCTION, SKY_UNIFORMS } from "./sky-glsl.js";
+import { createSurfaceMaps, SURFACE_METRES } from "./surface-maps.js";
+import {
+  PROP_COLOR, PROP_NORMAL, PROP_ROUGHNESS, SURFACE_COMMON, TERRAIN_COLOR, TERRAIN_NORMAL, TERRAIN_ROUGHNESS,
+} from "./surface-shading.js";
+import { BROOK, PATH } from "./terrain-features.js";
+import { bindWaterToSky } from "./water.js";
 // The mist integrates density along the view ray and uses the opaque surface as
 // its endpoint, so it reads around trees and rocks without translucent fog planes.
 const mistFragment = `
@@ -52,9 +59,34 @@ const foliageLight = `
     leafGlow * (0.39 + 0.17 * transmittance) * valleyMistActive;
 `;
 
-function shadeSurface(material, kind, uniforms) {
+// Per-kind prop detail: normal strength, albedo gain and the mean roughness of the kind's map
+// (the authored roughness is scaled by map / mean, so a material keeps its character).
+const PROP_DETAIL = Object.freeze({
+  stone: { strength: 1.0, albedo: 0.9, roughnessMean: 0.838 },
+  timber: { strength: 0.95, albedo: 0.8, roughnessMean: 0.721 },
+  plaster: { strength: 0.9, albedo: 0.7, roughnessMean: 0.898 },
+  roof: { strength: 1.1, albedo: 0.9, roughnessMean: 0.523 },
+});
+
+/**
+ * Adds the valley's shading to a standard material. `kind` picks the ground, path, ridge or
+ * foliage detail; `options.mist` (default true) adds the valley mist; `options.surface` adds the
+ * V2 surface detail: "terrain" (four-layer splat) or a prop kind from PROP_DETAIL.
+ */
+function shadeSurface(material, kind, uniforms, { mist = true, surface = null, maps = null } = {}) {
   const originalCompile = material.onBeforeCompile;
   const detail = { terrain: groundDetail, path: pathDetail, ridge: ridgeDetail }[kind] || "";
+  const terrain = surface === "terrain";
+  const prop = surface && !terrain ? PROP_DETAIL[surface] : null;
+  if (surface && !terrain && !prop) throw new RangeError(`Unknown surface kind "${surface}"`);
+  if (surface) {
+    material.defines = { ...material.defines, [terrain ? "SURF_TERRAIN" : "SURF_PROP"]: "" };
+    if (prop) material.defines.SURF_M = SURFACE_METRES[surface].toFixed(3);
+    material.userData.surfaceKind = surface;
+    material.surfaceTextures = terrain
+      ? ["grass", "soil", "rock", "mud"].flatMap((k) => [maps.kinds[k].albedo, maps.kinds[k].nr])
+      : [maps.kinds[surface].albedo, maps.kinds[surface].nr];
+  }
   material.onBeforeCompile = function (shader, renderer) {
     originalCompile.call(this, shader, renderer);
     Object.assign(shader.uniforms, uniforms);
@@ -68,6 +100,27 @@ function shadeSurface(material, kind, uniforms) {
         #endif
         valleyWorld = (modelMatrix * valleyPosition).xyz;
       `);
+    let surfaceCommon = "", surfaceColor = "";
+    if (surface) {
+      Object.assign(shader.uniforms, maps.uniforms);
+      if (terrain) {
+        for (const k of ["grass", "soil", "rock", "mud"]) {
+          const name = k[0].toUpperCase() + k.slice(1);
+          shader.uniforms[`s${name}A`] = { value: maps.kinds[k].albedo };
+          shader.uniforms[`s${name}N`] = { value: maps.kinds[k].nr };
+        }
+        surfaceCommon = `${[...["Grass", "Soil", "Rock", "Mud"].flatMap((n) => [`uniform sampler2D s${n}A;`, `uniform sampler2D s${n}N;`])].join("\n")}`;
+        surfaceColor = TERRAIN_COLOR;
+      } else {
+        shader.uniforms.surfA = { value: maps.kinds[surface].albedo };
+        shader.uniforms.surfN = { value: maps.kinds[surface].nr };
+        shader.uniforms.surfNormalStrength = { value: prop.strength };
+        shader.uniforms.surfAlbedoGain = { value: prop.albedo };
+        shader.uniforms.surfRoughnessMean = { value: prop.roughnessMean };
+        surfaceCommon = "uniform sampler2D surfA;\nuniform sampler2D surfN;\nuniform float surfNormalStrength, surfAlbedoGain, surfRoughnessMean;";
+        surfaceColor = PROP_COLOR;
+      }
+    }
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", `
         #include <common>
@@ -75,27 +128,243 @@ function shadeSurface(material, kind, uniforms) {
         uniform sampler2D valleyVariation;
         uniform vec3 valleySun, valleyAir, valleyWarmMist, valleyFloorMist;
         uniform float valleyMistActive;
+        ${surface ? `${surfaceCommon}\n${SURFACE_COMMON}` : ""}
       `)
-      .replace("#include <color_fragment>", `#include <color_fragment>\n${detail}`)
-      .replace("#include <tonemapping_fragment>", `${mistFragment}\n#include <tonemapping_fragment>`)
-      .replace("#include <fog_fragment>", `
-        if (valleyMistActive < 0.5) {
-          #include <fog_fragment>
-        }
-      `);
+      .replace("#include <color_fragment>", `#include <color_fragment>\n${detail}\n${surfaceColor}`);
+    if (mist) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <tonemapping_fragment>", `${mistFragment}\n#include <tonemapping_fragment>`)
+        .replace("#include <fog_fragment>", `
+          if (valleyMistActive < 0.5) {
+            #include <fog_fragment>
+          }
+        `);
+    }
     if (kind === "path") {
       shader.fragmentShader = shader.fragmentShader.replace("#include <roughnessmap_fragment>", `
         #include <roughnessmap_fragment>
         roughnessFactor *= mix(0.61, 1.0, patina);
       `);
     }
+    if (surface) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>\n${terrain ? TERRAIN_ROUGHNESS : PROP_ROUGHNESS}`)
+        .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>\n${terrain ? TERRAIN_NORMAL : PROP_NORMAL}`);
+    }
     if (kind === "foliage") {
       shader.fragmentShader = shader.fragmentShader.replace("#include <emissivemap_fragment>",
         `#include <emissivemap_fragment>\n${foliageLight}`);
     }
   };
-  material.customProgramCacheKey = () => `veiled-pass-${kind}`;
+  material.customProgramCacheKey = () => `veiled-pass-${kind}-${surface ?? "plain"}-${mist ? "mist" : "fog"}`;
   material.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lighting table and time of day
+//
+// One sun parameter set per preset drives the sun, sky, haze and ambient. Illuminance is in lux;
+// a preset's EV100 converts it to renderer units with the Frostbite camera exposure
+// 1 / (1.2 · 2^EV100), so presets keep physical sun/sky ratios while the "camera" adapts.
+// No lighting reference was supplied: every value is inferred and its source says from what.
+// ---------------------------------------------------------------------------------------------
+export const TIME_OF_DAY = Object.freeze(["dawn", "noon", "golden-hour", "dusk"]);
+export const DEFAULT_TIME_OF_DAY = "golden-hour";
+export const TIME_OF_DAY_LABELS = Object.freeze({
+  dawn: "dawn", noon: "noon", "golden-hour": "golden hour", dusk: "dusk",
+});
+
+const SRC = {
+  solar: "inferred: luminous solar constant 133.8 klx (Darula, Kittler & Gueymard 2005)",
+  dni: "inferred: clear-sky beam 0.7^(AM^0.678) (Meinel & Meinel 1976), air mass after Kasten & Young 1989",
+  exposure: "inferred: Frostbite exposure 1/(1.2·2^EV100) (Lagarde & de Rousiers 2014)",
+  albedo: "inferred: grass and soil albedo 0.15–0.25 (broadband surface albedo tables)",
+  fill: "inferred: stand-in for multi-bounce light the renderer does not trace; same sky/fill ratio as the authored rig (0.55 / 1.5)",
+  art: "inferred: art-directed to the sky hue at this sun elevation (no reference supplied)",
+};
+const v = (value, source) => Object.freeze({ value, source });
+
+export const LIGHTING_TABLE = Object.freeze({
+  global: Object.freeze({
+    solarIlluminance: v(133800, SRC.solar),
+    groundAlbedo: v(0.18, SRC.albedo),
+    fillShare: v(0.35, SRC.fill),
+    fillElevation: v(30, SRC.fill),
+  }),
+  presets: Object.freeze({
+    dawn: Object.freeze({
+      elevation: v(4, "inferred: sunrise light, sun a few degrees over the eastern ridge"),
+      azimuth: v(80, "inferred: rising east of the valley axis (clockwise from the hero peak)"),
+      clearness: v(0.6, "inferred: morning valley mist removes ~40% of the clear-sky beam"),
+      sunTemperature: v(2900, "inferred: sunrise sunlight 2,000–3,500 K (photographic CCT tables)"),
+      skyIlluminance: v(3000, "inferred: sunrise ambient ~400 lx at 0°, rising quickly; Lux table (Wikipedia)"),
+      skyTemperature: v(10000, "inferred: blue-hour sky 9,000–12,000 K"),
+      ev100: v(11, "inferred: EV 9–11 just after sunset / before sunrise (exposure value tables)"),
+      fogDensity: v(0.0085, "inferred: dawn radiation fog is the densest of the day"),
+      fogColor: v("#d0c8c6", SRC.art),
+      zenith: v("#4d6a99", SRC.art),
+      horizon: v("#f1c9ae", SRC.art),
+      lowerSky: v("#bdb8bb", SRC.art),
+      glow: v("#ff9e70", SRC.art),
+      mistAir: v("#c3c8d2", SRC.art),
+      mistWarm: v("#f6c0a0", SRC.art),
+      mistFloor: v("#d5d2cd", SRC.art),
+    }),
+    noon: Object.freeze({
+      elevation: v(62, "inferred: summer noon at about 35°N (90° − latitude + 23.4° declination ≈ 78°), lowered for a mid-season day"),
+      azimuth: v(170, "inferred: due south of the valley axis"),
+      clearness: v(0.85, "inferred: light haze in a mountain valley"),
+      sunTemperature: v(5600, "inferred: noon sunlight 5,500–6,000 K (CCT tables)"),
+      skyIlluminance: v(20000, "inferred: daylight, not direct sun, 10–25 klx (Lux table, Wikipedia)"),
+      skyTemperature: v(12000, "inferred: clear blue sky 10,000–20,000 K"),
+      ev100: v(15, "inferred: typical scene in full sunlight EV 15 (sunny 16 rule)"),
+      fogDensity: v(0.0045, "inferred: noon thermals lift and thin the valley haze"),
+      fogColor: v("#c2d3de", SRC.art),
+      zenith: v("#2f6ec2", SRC.art),
+      horizon: v("#d6e3ea", SRC.art),
+      lowerSky: v("#bfccd2", SRC.art),
+      glow: v("#fff1da", SRC.art),
+      mistAir: v("#b9cddb", SRC.art),
+      mistWarm: v("#f3e2c8", SRC.art),
+      mistFloor: v("#cbd0c8", SRC.art),
+    }),
+    "golden-hour": Object.freeze({
+      elevation: v(10, "inferred: golden hour, sun below ~10° (photographic convention)"),
+      azimuth: v(-26.6, "inferred: keeps the authored back-lit view toward the hero peak (sun at -31, 33, -62)"),
+      clearness: v(0.75, "inferred: late-afternoon haze over the valley"),
+      sunTemperature: v(3400, "inferred: golden-hour sunlight 3,000–3,500 K"),
+      skyIlluminance: v(8000, "inferred: diffuse daylight at 10° elevation, between 400 lx (sunset) and 10 klx"),
+      skyTemperature: v(9000, "inferred: clear sky away from the sun 8,000–10,000 K"),
+      ev100: v(12.5, "inferred: EV 12–14 just before sunset (exposure value tables)"),
+      fogDensity: v(0.0062, "inferred: slightly thinner than the authored 0.0068 so long shadows read"),
+      fogColor: v("#c4ccca", SRC.art),
+      zenith: v("#3d76b8", "inferred: authored Veiled Pass zenith, kept"),
+      horizon: v("#ebdcc6", SRC.art),
+      lowerSky: v("#c4cccb", SRC.art),
+      glow: v("#ffac70", SRC.art),
+      mistAir: v("#b4cad6", "inferred: authored Veiled Pass mist, kept"),
+      mistWarm: v("#f3c49c", SRC.art),
+      mistFloor: v("#c6cbc1", "inferred: authored Veiled Pass mist, kept"),
+    }),
+    dusk: Object.freeze({
+      elevation: v(2, "inferred: sun touching the western ridge"),
+      azimuth: v(-48, "inferred: setting further around than golden hour"),
+      clearness: v(0.7, "inferred: evening haze"),
+      sunTemperature: v(2300, "inferred: sunset sunlight ~2,000–2,500 K"),
+      skyIlluminance: v(1500, "inferred: sunset ambient ~400 lx at 0° (Lux table, Wikipedia), sun still 2° up"),
+      skyTemperature: v(12000, "inferred: blue-hour sky above 10,000 K"),
+      ev100: v(10, "inferred: EV 12 at sunset, 9–11 just after (exposure value tables)"),
+      fogDensity: v(0.0072, "inferred: cooling air thickens the haze"),
+      fogColor: v("#9a93a0", SRC.art),
+      zenith: v("#2b3a63", SRC.art),
+      horizon: v("#e8a07a", SRC.art),
+      lowerSky: v("#827a86", SRC.art),
+      glow: v("#ff7c48", SRC.art),
+      mistAir: v("#a3a5b6", SRC.art),
+      mistWarm: v("#f2a27a", SRC.art),
+      mistFloor: v("#b0abaf", SRC.art),
+    }),
+  }),
+  // The Celestial Storm keeps its authored rig: the Veiled Pass lights at the Storm's 0.32 scale.
+  storm: Object.freeze({
+    direction: v([-31, 33, -62], "inferred: authored Veiled Pass sun position (valley-world.js), kept for the Storm"),
+    sunColor: v("#ffd8a6", "inferred: authored Veiled Pass sun colour"),
+    sunIntensity: v(3.7 * 0.32, "inferred: authored sun 3.7 × the Storm's 0.32 light scale (storm-scene.js)"),
+    skyIntensity: v(1.5 * 0.32, "inferred: authored hemisphere 1.5 × 0.32"),
+    fillIntensity: v(0.55 * 0.32, "inferred: authored fill 0.55 × 0.32"),
+  }),
+});
+
+const toRadians = Math.PI / 180;
+/** Kasten & Young (1989) relative optical air mass for a sun elevation in degrees. */
+export function airMass(elevation) {
+  const h = Math.max(elevation, 0);
+  return 1 / (Math.sin(h * toRadians) + 0.50572 * (h + 6.07995) ** -1.6364);
+}
+/** Direct normal illuminance (lux) of a clear-sky sun, scaled by the preset's clearness. */
+export function directIlluminance(elevation, clearness = 1) {
+  return LIGHTING_TABLE.global.solarIlluminance.value * 0.7 ** (airMass(elevation) ** 0.678) * clearness;
+}
+/** Frostbite exposure: scene luminance (cd/m²) to normalized display units. */
+export function exposureScale(ev100) {
+  return 1 / (1.2 * 2 ** ev100);
+}
+/**
+ * Linear-sRGB colour of a black body (Kim et al. 2002 Planckian locus fit), normalized to unit
+ * luminance so a light's intensity alone carries its illuminance.
+ */
+export function kelvinToLinear(kelvin) {
+  const t = Math.min(Math.max(kelvin, 1667), 25000);
+  const x = t <= 4000
+    ? -0.2661239e9 / t ** 3 - 0.2343589e6 / t ** 2 + 0.8776956e3 / t + 0.17991
+    : -3.0258469e9 / t ** 3 + 2.1070379e6 / t ** 2 + 0.2226347e3 / t + 0.24039;
+  const y = t <= 2222
+    ? -1.1063814 * x ** 3 - 1.3481102 * x ** 2 + 2.18555832 * x - 0.20219683
+    : t <= 4000
+      ? -0.9549476 * x ** 3 - 1.37418593 * x ** 2 + 2.09137015 * x - 0.16748867
+      : 3.081758 * x ** 3 - 5.8733867 * x ** 2 + 3.75112997 * x - 0.37001483;
+  const X = x / y, Z = (1 - x - y) / y;
+  const rgb = [
+    3.2406 * X - 1.5372 - 0.4986 * Z,
+    -0.9689 * X + 1.8758 + 0.0415 * Z,
+    0.0557 * X - 0.204 + 1.057 * Z,
+  ].map((c) => Math.max(c, 0));
+  const luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  return rgb.map((c) => c / luminance);
+}
+/** Unit vector toward the sun. Azimuth is clockwise from the hero peak (−z) toward +x. */
+export function sunDirection(elevation, azimuth) {
+  const e = elevation * toRadians, a = azimuth * toRadians;
+  return [Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e)];
+}
+
+/** Resolves one preset into renderer-ready values (plain numbers and arrays, no three.js). */
+export function sunParameters(name = DEFAULT_TIME_OF_DAY) {
+  const preset = LIGHTING_TABLE.presets[name];
+  if (!preset) throw new RangeError(`Unknown time of day "${name}"`);
+  const p = Object.fromEntries(Object.entries(preset).map(([key, entry]) => [key, entry.value]));
+  const g = Object.fromEntries(Object.entries(LIGHTING_TABLE.global).map(([key, entry]) => [key, entry.value]));
+  const scale = exposureScale(p.ev100);
+  const direction = sunDirection(p.elevation, p.azimuth);
+  const sunLux = directIlluminance(p.elevation, p.clearness);
+  const bounceLux = g.groundAlbedo * sunLux * Math.max(direction[1], 0);
+  const sunColor = kelvinToLinear(p.sunTemperature), skyColor = kelvinToLinear(p.skyTemperature);
+  return {
+    name,
+    ev100: p.ev100,
+    exposure: scale,
+    direction,
+    illuminance: { sun: sunLux, sky: p.skyIlluminance, bounce: bounceLux, fill: p.skyIlluminance * g.fillShare },
+    sun: { color: sunColor, intensity: sunLux * scale },
+    // Hemisphere: sky irradiance from above, ground bounce (tinted by sun and grass) from below.
+    sky: {
+      color: skyColor,
+      intensity: p.skyIlluminance * scale,
+      groundColor: [0.62, 0.6, 0.42].map((tint, i) => tint * sunColor[i] * bounceLux / p.skyIlluminance),
+    },
+    fill: {
+      color: skyColor,
+      intensity: p.skyIlluminance * g.fillShare * scale,
+      direction: sunDirection(g.fillElevation, p.azimuth + 180),
+    },
+    fog: { color: p.fogColor, density: p.fogDensity },
+    dome: { zenith: p.zenith, horizon: p.horizon, lowerSky: p.lowerSky, glow: p.glow },
+    mist: { air: p.mistAir, warm: p.mistWarm, floor: p.mistFloor },
+  };
+}
+
+/** The Storm's fixed rig in the same shape as sunParameters' light fields. */
+export function stormLight() {
+  const s = LIGHTING_TABLE.storm;
+  const length = Math.hypot(...s.direction.value);
+  return {
+    name: "storm",
+    direction: s.direction.value.map((c) => c / length),
+    sunHex: s.sunColor.value,
+    sunIntensity: s.sunIntensity.value,
+    skyIntensity: s.skyIntensity.value,
+    fillIntensity: s.fillIntensity.value,
+  };
 }
 
 export function enhanceAtmosphere(T, scene, world) {
@@ -120,6 +389,8 @@ export function enhanceAtmosphere(T, scene, world) {
       horizon: { value: new T.Color("#e6e2d6") },
       lowerSky: { value: new T.Color("#c4d0d4") },
       dawn: { value: new T.Color("#ffb37c") },
+      sunHalo: { value: new T.Color(1.0, 0.68, 0.43) },
+      sunDisc: { value: new T.Color(2.8, 2.1, 1.46) },
     },
     vertexShader: `
       varying vec3 skyDirection;
@@ -131,42 +402,11 @@ export function enhanceAtmosphere(T, scene, world) {
       }
     `,
     fragmentShader: `
-      uniform vec3 sunDirection;
-      uniform vec3 zenith;
-      uniform vec3 horizon;
-      uniform vec3 lowerSky;
-      uniform vec3 dawn;
+      ${SKY_UNIFORMS}
       varying vec3 skyDirection;
-      float skyHash(vec2 p) {
-        vec3 q = fract(vec3(p.xyx) * 0.1031);
-        q += dot(q, q.yzx + 33.33);
-        return fract((q.x + q.y) * q.z);
-      }
-      float skyNoise(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), f.x),
-                   mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + 1.0), f.x), f.y);
-      }
+      ${SKY_FUNCTION}
       void main() {
-        vec3 direction = normalize(skyDirection);
-        float elevation = max(direction.y, 0.0);
-        vec3 color = mix(horizon, zenith, pow(elevation, 0.73));
-        color = mix(color, lowerSky, 1.0 - smoothstep(-0.25, 0.0, direction.y));
-        float alignment = max(dot(direction, sunDirection), 0.0);
-        float horizonGlow = (1.0 - smoothstep(0.0, 0.58, elevation)) * pow(alignment, 5.0);
-        color = mix(color, dawn, 0.70 * horizonGlow);
-        // Project wisps onto a distant, shallow layer fading toward the horizon.
-        vec2 cloudUV = direction.xz / max(0.24, direction.y + 0.18) * vec2(2.2, 5.1);
-        vec2 vapor = vec2(skyNoise(cloudUV), skyNoise(cloudUV * 3.25));
-        float cloud = smoothstep(0.49, 0.73, vapor.x * 0.68 + vapor.y * 0.32);
-        cloud *= smoothstep(0.025, 0.24, direction.y) * (1.0 - smoothstep(0.65, 1.0, elevation));
-        vec3 cloudTint = mix(vec3(0.63, 0.67, 0.72), vec3(0.93, 0.68, 0.49), horizonGlow);
-        color = mix(color, cloudTint, cloud * 0.36);
-        float halo = pow(alignment, 35.0) * 0.14 + pow(alignment, 240.0) * 0.28;
-        float disc = smoothstep(0.99974, 0.99991, alignment);
-        color += vec3(1.0, 0.68, 0.43) * halo;
-        color = mix(color, vec3(2.8, 2.1, 1.46), disc);
+        vec3 color = valleySky(normalize(skyDirection));
         gl_FragColor = vec4(color, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -175,6 +415,10 @@ export function enhanceAtmosphere(T, scene, world) {
   });
   const sky = new T.Mesh(new T.SphereGeometry(1, 32, 16), skyMaterial);
   sky.name = "Valley atmosphere sky";
+  // Water reflects this very sky: its uniforms are the dome's own objects (see water.js).
+  scene.traverse((object) => {
+    if (object.material?.userData?.valleyWater) bindWaterToSky(object.material, skyMaterial.uniforms);
+  });
   sky.frustumCulled = false;
   sky.renderOrder = 1000;
   // A camera-centered unit sphere works with either engine camera far distance.
@@ -208,25 +452,12 @@ export function enhanceAtmosphere(T, scene, world) {
     );
   }
   const size = 256,
-    soil = new Uint8Array(size * size * 4),
-    variation = new Uint8Array(size * size * 4),
-    soilRelief = new Float32Array(size * size);
+    variation = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++)
     for (let x = 0; x < size; x++) {
       const u = x / size,
         v = y / size;
-      const broad = noise(u, v, 8),
-        medium = noise(u, v, 32);
-      const grit = noise(u, v, 128), grains = hash(x, y);
-      const brightness =
-        0.78 + broad * 0.15 + medium * 0.16 + (grit - 0.5) * 0.19 +
-          (grains - 0.5) * 0.115;
       const i = (y * size + x) * 4;
-      soil[i] = Math.min(255, brightness * (231 + medium * 19));
-      soil[i + 1] = Math.min(255, brightness * (231 + broad * 22));
-      soil[i + 2] = Math.min(255, brightness * (222 + medium * 17));
-      soil[i + 3] = 255;
-      soilRelief[i / 4] = broad * 0.18 + medium * 0.34 + grit * 0.35 + grains * 0.13;
       variation[i] = Math.round(noise(u, v, 5) * 255);
       variation[i + 1] = Math.round(noise(u, v, 21) * 255);
       variation[i + 3] = 255;
@@ -243,33 +474,9 @@ export function enhanceAtmosphere(T, scene, world) {
     texture.needsUpdate = true;
     return texture;
   }
-  function surfaceMaps(relief, repeat) {
-    const normals = new Uint8Array(size * size * 4),
-      roughness = new Uint8Array(size * size * 4);
-    const sample = (x, y) =>
-      relief[((y + size) % size) * size + ((x + size) % size)];
-    for (let y = 0; y < size; y++)
-      for (let x = 0; x < size; x++) {
-        const nx = sample(x - 1, y) - sample(x + 1, y);
-        const ny = sample(x, y - 1) - sample(x, y + 1);
-        const inverseLength = 1 / Math.hypot(nx, ny, 1),
-          i = (y * size + x) * 4;
-        normals[i] = Math.round((nx * inverseLength * 0.5 + 0.5) * 255);
-        normals[i + 1] = Math.round((ny * inverseLength * 0.5 + 0.5) * 255);
-        normals[i + 2] = Math.round((inverseLength * 0.5 + 0.5) * 255);
-        normals[i + 3] = 255;
-        // MeshStandardMaterial samples roughness from the green channel.
-        roughness[i + 1] = Math.round((0.87 + relief[i / 4] * 0.13) * 255);
-        roughness[i + 3] = 255;
-      }
-    return {
-      normalMap: dataTexture(normals, repeat),
-      roughnessMap: dataTexture(roughness, repeat),
-    };
-  }
-  const soilTexture = dataTexture(soil, 17, true);
-  // Keep broad ground color variation and tile the relief at a finer scale.
-  const soilDetail = surfaceMaps(soilRelief, 38);
+  // V2 surface maps: terrain layers and prop detail (surface-maps.js). Images load in the
+  // background; until they decode, `surfReady` is 0 and the shaders show the plain materials.
+  const maps = createSurfaceMaps(T);
   const baseFog = scene.fog;
   const uniforms = {
     valleyVariation: { value: dataTexture(variation, 1) },
@@ -280,9 +487,9 @@ export function enhanceAtmosphere(T, scene, world) {
     valleyFloorMist: { value: new T.Color("#c6cbc1") },
   };
   const shaded = new Set();
-  function applyShading(object, kind) {
+  function applyShading(object, kind, surface = null, mist = true) {
     if (!shaded.has(object.material)) {
-      shadeSurface(object.material, kind, uniforms);
+      shadeSurface(object.material, kind, uniforms, { mist, surface, maps: surface ? surfaces : null });
       shaded.add(object.material);
     }
     const onBeforeRender = object.onBeforeRender;
@@ -292,8 +499,42 @@ export function enhanceAtmosphere(T, scene, world) {
       uniforms.valleyMistActive.value = currentScene.fog === baseFog && baseFog?.isFogExp2 ? 1 : 0;
     };
   }
-  const propDetails = new Map(),
-    propMaterials = new Map();
+  // Shared by every surface program. The pond and brook come from the world's own placement.
+  const pond = world.pond?.object;
+  const surfaceUniforms = {
+    surfReady: { value: 0 },
+    surfPond: { value: new T.Vector4(pond?.position.x ?? 1e5, pond?.position.z ?? 1e5, pond?.position.y ?? 0, pond?.scale.x ?? 1) },
+    surfPath: { value: new T.Vector4(PATH.x0, PATH.amp, PATH.k, PATH.z0) },
+    surfPathRange: { value: new T.Vector2(PATH.zEnd, PATH.zStart) },
+    surfBrook: { value: new T.Vector4(BROOK.x0, BROOK.amp, BROOK.k, BROOK.z0) },
+    surfBrook2: { value: new T.Vector4(BROOK.amp2, BROOK.k2, BROOK.zSource, BROOK.zMouth) },
+    // Slope = 1 - normal.y. Over the playable ground the 90th percentile is 0.0147 and the
+    // steepest faces (pond rim, brook banks) reach 0.04: rock takes over between 0.018 and 0.030,
+    // and the high ground (from 4.5 m up) leans toward it (see DEVELOPMENT.md "Surfaces").
+    surfRock: { value: new T.Vector4(0.018, 0.030, 4.5, 0.0025) },
+    surfSoilColor: { value: new T.Color("#85705a") },
+    surfRockColor: { value: new T.Color("#5c6058") },
+    surfMudColor: { value: new T.Color("#3f352b") },
+  };
+  const surfaces = { kinds: maps.kinds, uniforms: surfaceUniforms };
+  maps.ready.then(() => { surfaceUniforms.surfReady.value = maps.loaded ? 1 : 0; });
+
+  // Materials of props whose UV mapping stretches on scaled geometry: the canvas albedo is
+  // replaced by world-space triplanar detail of the same kind, and the base colour takes the
+  // canvas's average so the look holds. `texture.userData.surface` names the kind.
+  const propMaterials = new Map();
+  function propMaterial(material) {
+    if (!propMaterials.has(material)) {
+      const enhanced = material.clone();
+      const kind = material.map.userData.surface;
+      enhanced.map = null;
+      const average = material.map.userData.average;
+      if (average) enhanced.color.multiply(new T.Color(...average));
+      enhanced.userData.surfaceKind = kind;
+      propMaterials.set(material, enhanced);
+    }
+    return propMaterials.get(material);
+  }
   scene.traverse((object) => {
     const material = object.material;
     if (
@@ -309,64 +550,106 @@ export function enhanceAtmosphere(T, scene, world) {
       material.vertexColors
     ) {
       object.material = material.clone();
-      object.material.map = soilTexture;
-      Object.assign(object.material, soilDetail);
-      object.material.normalScale.setScalar(0.72);
       object.material.roughness = 1;
-      applyShading(object, "terrain");
+      applyShading(object, "terrain", "terrain");
       return;
     }
-
-    // The authored wood and stone batches share two canvas albedos. Derive relief
-    // from those patterns so the normals line up with grain and mineral flecks.
-    const map = material.map;
-    if (
-      object.isInstancedMesh ||
-      !object.geometry.getAttribute("uv") ||
-      !map?.isCanvasTexture ||
-      object.geometry.type === "CircleGeometry" ||
-      map.image?.width !== size ||
-      map.image.height !== size ||
-      material.normalMap ||
-      material.roughnessMap
-    ) {
-      if (material.userData.valleySurface) applyShading(object, material.userData.valleySurface);
-      return;
+    let surfaceKind = material.userData.surfaceKind;
+    if (material.map?.userData?.surface && !object.isInstancedMesh && object.geometry.type !== "CircleGeometry") {
+      object.material = propMaterial(material);
+      surfaceKind = object.material.userData.surfaceKind;
     }
-    if (!propDetails.has(map)) {
-      const pixels = map.image
-        .getContext("2d")
-        .getImageData(0, 0, size, size).data;
-      const relief = new Float32Array(size * size);
-      // Match the canvas upload's row order in the DataTexture's UV space.
-      for (let y = 0; y < size; y++) {
-        const sourceY = map.flipY ? size - 1 - y : y;
-        for (let x = 0; x < size; x++) {
-          const p = (sourceY * size + x) * 4;
-          relief[y * size + x] =
-            (pixels[p] * 0.21 + pixels[p + 1] * 0.72 + pixels[p + 2] * 0.07) / 255;
-        }
-      }
-      const detail = surfaceMaps(relief, 1);
-      for (const texture of [detail.normalMap, detail.roughnessMap]) {
-        texture.repeat.copy(map.repeat);
-        texture.offset.copy(map.offset);
-        texture.center.copy(map.center);
-        texture.rotation = map.rotation;
-      }
-      propDetails.set(map, detail);
-    }
-    if (!propMaterials.has(material)) {
-      const enhanced = Object.assign(material.clone(), propDetails.get(map));
-      enhanced.normalScale.setScalar(material.userData.valleySurface === "path" ? 0.82 : 0.6);
-      propMaterials.set(material, enhanced);
-    }
-    object.material = propMaterials.get(material);
-    if (material.userData.valleySurface) applyShading(object, material.userData.valleySurface);
+    const valleySurface = object.material.userData.valleySurface;
+    if (surfaceKind && PROP_DETAIL[surfaceKind]) applyShading(object, valleySurface ?? "prop", surfaceKind, !!valleySurface);
+    else if (valleySurface) applyShading(object, valleySurface);
   });
+  /** Gives a kit (GLB) material its surface detail; null for materials without a kind. */
+  const kitKinds = { Stone: "stone", Wood: "timber", Vermilion: "timber", BlackLacquer: "timber", Plaster: "plaster", Roof: "roof" };
+  const kitMaterials = new Map();
+  function kitMaterial(material) {
+    const kind = kitKinds[material.name];
+    if (!kind) return material;
+    if (!kitMaterials.has(material)) {
+      const enhanced = material.clone();
+      shadeSurface(enhanced, "prop", uniforms, { mist: false, surface: kind, maps: surfaces });
+      kitMaterials.set(material, enhanced);
+    }
+    return kitMaterials.get(material);
+  }
 
   // Match low-altitude sky haze without replacing the world's fog model/range.
   if (baseFog?.color) baseFog.color.set("#bccfd8");
+  // The time-of-day rig: the world's hemisphere and fill lights, found before any later system
+  // (Storm, polish) adds its own lights to the scene.
+  const fill = scene.children.find((object) =>
+    object.isDirectionalLight && object !== daylight && !object.castShadow && object.intensity > 0);
+  sky.userData.lighting = {
+    sun: sunlight,
+    sky: skyMaterial.uniforms,
+    mist: uniforms,
+    fog: baseFog,
+    background: scene.background?.isColor ? scene.background : null,
+    hemisphere: scene.children.find((object) => object.isHemisphereLight) ?? null,
+    fill: fill ?? null,
+    daylight: daylight ?? null,
+  };
+  sky.userData.surfaces = { ...surfaces, maps, kitMaterial };
   scene.userData.valleyAtmosphere = sky;
   return sky;
+}
+
+/**
+ * Applies a preset's sky dome, haze and mist (sunParameters output) to the atmosphere. Objects
+ * the Storm swaps out (fog, background) are edited in place, so the Storm restores the new look.
+ */
+export function applyTimeOfDay(T, sky, params) {
+  const rig = sky.userData.lighting;
+  rig.sun.set(...params.direction);
+  const dome = rig.sky;
+  dome.zenith.value.set(params.dome.zenith);
+  dome.horizon.value.set(params.dome.horizon);
+  dome.lowerSky.value.set(params.dome.lowerSky);
+  dome.dawn.value.set(params.dome.glow);
+  dome.sunHalo.value.set(params.dome.glow).multiplyScalar(0.9);
+  dome.sunDisc.value.setRGB(...params.sun.color.map((c) => c * 2.2));
+  rig.mist.valleyAir.value.set(params.mist.air);
+  rig.mist.valleyWarmMist.value.set(params.mist.warm);
+  rig.mist.valleyFloorMist.value.set(params.mist.floor);
+  if (rig.fog?.isFogExp2) {
+    rig.fog.color.set(params.fog.color);
+    rig.fog.density = params.fog.density;
+  }
+  rig.background?.set(params.fog.color);
+}
+
+/**
+ * Sets the hemisphere and fill lights from a preset (sunParameters) or the Storm rig (stormLight).
+ * Called every frame: the Storm scales scene lights on entry and restores them on exit.
+ */
+export function applyAmbient(sky, params) {
+  const { hemisphere, fill } = sky.userData.lighting;
+  if (params.name === "storm") {
+    if (hemisphere) {
+      hemisphere.color.set("#d6e6f6");
+      hemisphere.groundColor.set("#6f6a4c");
+      hemisphere.intensity = params.skyIntensity;
+    }
+    if (fill) {
+      fill.color.set("#c1d8eb");
+      fill.intensity = params.fillIntensity;
+      fill.position.set(24, 22, 48);
+    }
+    return;
+  }
+  if (hemisphere) {
+    hemisphere.color.setRGB(...params.sky.color);
+    hemisphere.groundColor.setRGB(...params.sky.groundColor);
+    hemisphere.intensity = params.sky.intensity;
+  }
+  if (fill) {
+    fill.color.setRGB(...params.fill.color);
+    fill.intensity = params.fill.intensity;
+    const d = params.fill.direction;
+    fill.position.set(d[0] * 50, d[1] * 50, d[2] * 50);
+  }
 }

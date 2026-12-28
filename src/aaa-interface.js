@@ -14,10 +14,11 @@ export function createInterface({ root }) {
   title.id = "title-card";
   title.innerHTML = `
     <div class="title-mon" aria-hidden="true"></div>
-    <small>木漏れ日の谷</small>
-    <h1>Komorebi Valley</h1>
-    <p>Relight the Veiled Pass · Weather the Celestial Storm</p>
-    <span class="title-press">Press any key or button</span>`;
+    <small>天嵐 · 木漏れ日の谷</small>
+    <h1>Celestial Storm</h1>
+    <p>Komorebi Valley · The Shrine Order has fallen</p>
+    <span class="title-press">Press any key or button</span>
+    <span class="title-tutorial">New here? T / View in the Storm opens the Veiled Pass tutorial</span>`;
   if (showTitle) root.append(title);
   else title.remove();
 
@@ -28,7 +29,7 @@ export function createInterface({ root }) {
   root.append(veil);
   const AREAS = {
     storm: ["天嵐 · CELESTIAL STORM", "The Celestial Storm", "The Shrine Order has fallen."],
-    pass: ["霧の峠 · THE VEILED PASS", "The Veiled Pass", "Something woke beyond the cedars."],
+    pass: ["チュートリアル · TUTORIAL", "The Veiled Pass", "Learn the path before the storm."],
   };
   const reduce = matchMedia("(prefers-reduced-motion: reduce)");
   let veiled = false, allowClick = false;
@@ -60,7 +61,7 @@ export function createInterface({ root }) {
   }
   // Scene-change buttons (mouse, keyboard or the pad's menu A) pass through the veil.
   document.addEventListener("click", (e) => {
-    const button = e.target.closest?.("#storm-enter, #storm-leave");
+    const button = e.target.closest?.("#storm-enter, #storm-leave, #storm-tutorial");
     if (!button || allowClick) return;
     e.stopImmediatePropagation();
     e.preventDefault();

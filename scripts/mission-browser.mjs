@@ -151,25 +151,30 @@ try {
 
   // 3 · Drop into the corridor north of the cloister wall, sprint, run the wall and kick
   // off north onto the eave.
-  const runSeen = page.evaluate(() => new Promise((resolve) => {
-    const t0 = performance.now();
-    const poll = () => window.valley.state.parkour.wallRun ? resolve(true) : performance.now() - t0 > 9000 ? resolve(false) : requestAnimationFrame(poll);
-    poll();
-  }));
-  await go({ x: -10.35, z: -42.72 }, { done: "return st.grounded && d < .35 && speed < .3", timeout: 9000 });
-  await page.evaluate(() => window.pilot.release());
-  await page.waitForTimeout(250);
-  await go({ x: -18, z: -42.72 }, {
+  const wall = await page.evaluate(() => window.valley.freeRun.wall);
+  const entrance = wall.cx + wall.hx;
+  const lane = wall.cz + wall.hz + .5;
+  // Step fully clear of the last post before braking. Turning back toward its rim
+  // during the drop asks the character to mantle the post again.
+  await go({ x: entrance - .65, z: lane }, {
+    done: "return st.grounded && d < .35 && speed < .3 && st.position[1] < window.valley.world.height(st.position[0], st.position[2]) + .2",
+    timeout: 9000,
+  });
+  const runsBeforeSprint = (await state()).mission.stats.wallRuns;
+  const takeoff = entrance - 2.3, kick = takeoff - 1.4;
+  const finish = { x: wall.cx - wall.hx - 2, z: lane };
+  await go(finish, {
     sprint: true,
-    jump: "return st.position[0] < -12.0",
-    jump2: "return st.parkour.wallRun && st.position[0] < -13.4",
-    // Run the face, then steer north for the kick and the pull-up onto the eave.
-    aim: "return !st.grounded && !st.parkour.wallRun && st.position[0] < -13.4 ? { x: st.position[0], z: -40.5 } : { x: -18, z: -42.72 }",
+    jump: `return st.position[0] < ${takeoff}`,
+    jump2: `return st.parkour.wallRun && st.position[0] < ${kick}`,
+    aim: `return !st.grounded && !st.parkour.wallRun && st.position[0] < ${kick}
+      ? { x: st.position[0], z: ${lane + 2} } : ${JSON.stringify(finish)}`,
     done: "return st.mission.stage >= 4",
     timeout: 9000,
   });
-  check("wall-run engaged along the cloister wall", await runSeen);
-  check("reached the shrine roof (objective 3)", (await state()).mission.stage === 4);
+  const roof = await state();
+  check("wall-run engaged along the cloister wall", roof.mission.stats.wallRuns > runsBeforeSprint);
+  check("reached the shrine roof (objective 3)", roof.mission.stage === 4);
   await page.waitForTimeout(300);
   await shot("04-roof");
 

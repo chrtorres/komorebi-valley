@@ -2,6 +2,8 @@
 
 Playable transformation of the Agent Town fork. Start with `npm install`, `npm run dev -- --port 5180`, then open http://127.0.0.1:5180.
 
+The Celestial Storm is the main game; a fresh browser opens straight into it. The Veiled Pass is the tutorial: leave the Storm with T, Xbox View or the HUD's Tutorial button, and return with Menu/Start or Enter the Celestial Storm. Add `?start=pass` or `?start=storm` to choose explicitly.
+
 Explore in third person, kindle seven lanterns with E or Xbox X, jump with Space or A, hold jump to slow descent, run with Shift or RT. Drag to turn the camera or use the right stick. Left stick or WASD moves the pilgrim. Connect an Xbox pad and press a button to expose it to the browser.
 
 Progress and position autosave every five seconds, on restoration, on page exit, and using Save journey. Saves are local to this browser and origin. Keep the same port; clearing browser storage clears saves. Storage failures appear next to the save button.

@@ -5,6 +5,8 @@ import {
   writeJourney,
   deadzone,
   connectedGamepad,
+  physicalGamepad,
+  capturePad,
   frameDelta,
 } from "../src/journey.js";
 test("frame time handles startup timestamps and long pauses", () => {
@@ -89,4 +91,23 @@ test("gamepad permission denial preserves keyboard fallback", () => {
     }),
     undefined,
   );
+});
+
+test("a captured controller reads as idle to gameplay but not to menus", () => {
+  const pad = { id: "x", index: 0, mapping: "standard", connected: true, axes: [1, -1, .5, 0], buttons: [{ pressed: true, value: 1 }, { pressed: false, value: 0 }] };
+  const nav = { getGamepads: () => [pad] };
+  assert.equal(connectedGamepad(nav), pad);
+  capturePad(true);
+  try {
+    const idle = connectedGamepad(nav);
+    assert.equal(idle.mapping, "standard");
+    assert.equal(idle.connected, true);
+    assert.deepEqual(idle.axes, [0, 0, 0, 0]);
+    assert.deepEqual(idle.buttons.map((b) => b.pressed), [false, false]);
+    assert.equal(physicalGamepad(nav), pad);
+    assert.equal(connectedGamepad({ getGamepads: () => [] }), undefined, "no pad stays no pad");
+  } finally {
+    capturePad(false);
+  }
+  assert.equal(connectedGamepad(nav), pad);
 });

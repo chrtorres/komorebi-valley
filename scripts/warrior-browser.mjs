@@ -52,10 +52,11 @@ try {
       camera: camera.position.distanceTo(player.position),
     };
   });
-  record("The Veiled Pass heading survives startup", await page.locator("header h1").textContent() === "The Veiled Pass");
+  record("The Veiled Pass heading survives startup", await page.locator("header h1").textContent() === "Tutorial · The Veiled Pass");
   const start = await snapshot();
   record("Third-person camera and warrior visible", start.camera > 3);
-  record("Runtime model uses authored scale", Math.abs(start.scale - 1.8/1.652) < .00001);
+  const authored = JSON.parse(await readFile(new URL("../src/assets/warrior-metadata.json", import.meta.url), "utf8"));
+  record("Runtime model uses authored scale", Math.abs(start.scale - authored.scale) < .00001);
   record("Idle foot meets the root's rest plane", Math.abs(start.footing - .07*start.scale) < .006);
   record("Combat weapon is parented to the grip", start.grip);
   record("Exploration shows the kasa, face wrap and head wrap and loads textured human skin", await page.evaluate(() => {

@@ -1,6 +1,7 @@
-import { createCombat, ATTACKS } from "./combat-core.js";
+import { createCombat, MOVES, STANCES } from "./combat-core.js";
 import { separateCapsules } from "./combat-physics.js";
-import { createCombatControls } from "./combat-input.js";
+import { createCombatControls, STANCE_BINDINGS } from "./combat-input.js";
+import { COMBAT_ARTS_SAVE } from "./combat-arts-save.js";
 import { createCombatView } from "./combat-view.js";
 import "./combat.css";
 
@@ -20,18 +21,48 @@ export function createCombatRuntime(
     { id: "warden-ridge", x: 17, z: -54, health: 105 },
     // Mission encounter: the Hollow General wakes when the ridge signal is lit.
     { id: "hollow-general", x: -1, z: -48, health: 170, dormant: true }, // open field south of the cloister
+    // The Ashen Patrol: one of each archetype in the bamboo grove east of the path,
+    // near the (10, -20) thermal that lifts the player for a plunge.
+    { id: "patrol-spearman", archetype: "spearman", x: 22, z: -22, health: 90 },
+    { id: "patrol-brute", archetype: "brute", x: 20, z: -27, health: 160 },
+    { id: "patrol-duelist", archetype: "duelist", x: 25, z: -20, health: 110 },
+    { id: "patrol-archer", archetype: "archer", x: 28, z: -27, health: 60 },
   ];
-  const core = createCombat({ height, enemies, aggroRange: 8 });
+  // The original reader only knows these ids; the rest persist in COMBAT_ARTS_SAVE.
+  const legacyIds = new Set(enemies.filter((e) => !e.archetype).map((e) => e.id));
+  const artsIds = new Set(enemies.filter((e) => e.archetype).map((e) => e.id));
+  const core = createCombat({
+    height,
+    enemies,
+    aggroRange: 8,
+    posture: true,
+    tactics: true,
+    stances: true,
+    traversal: true,
+  });
+  const arts = COMBAT_ARTS_SAVE.read(storage);
+  const artsDefeated = (arts.data?.defeatedIds ?? []).filter((id) => artsIds.has(id));
+  let restored = false;
   try {
     const raw = storage.getItem(KEY);
-    if (raw) core.restore(JSON.parse(raw));
+    if (raw) {
+      const data = JSON.parse(raw);
+      restored = core.restore(
+        artsDefeated.length && Array.isArray(data?.defeatedIds)
+          ? { ...data, defeatedIds: [...data.defeatedIds, ...artsDefeated] }
+          : data,
+      );
+    }
   } catch {}
+  if (!restored && artsDefeated.length)
+    core.restore({ version: 1, health: 100, stamina: 100, defeatedIds: artsDefeated });
+  if (arts.data) core.setStance(arts.data.stance);
   const controls = createCombatControls(),
     view = createCombatView(T, scene, player);
   const panel = document.createElement("section");
   panel.id = "combat-hud";
   panel.setAttribute("aria-label", "Combat status");
-  panel.innerHTML = `<small>THE CEDAR WARDENS · OPTIONAL DUELS</small><div class="combat-bars"><label>Vitality <progress id="vitality" max="100" value="100"></progress></label><label>Spirit <progress id="stamina" max="100" value="100"></progress></label></div><div id="combo" role="status"></div><div id="combat-phase"></div><details><summary>Combat guide · J / K or RB / LB</summary><p>J / RB · light &nbsp; K / LB · heavy (hold to charge)<br>Alt / B · dodge &nbsp; Q / LT · guard; tap before impact to parry<br>F / RS click · lock target &nbsp; Space / A · jump / aerial follow-up</p><p>Light → light → light: sweeping finisher<br>Light → light → heavy: launcher<br>Light → heavy / heavy → light: mixed finisher<br>Heavy → heavy: crushing strike<br>Buffer the next press late in recovery. One aerial light per jump.</p><p>The wardens wait off the lantern path at the cedar courtyard. Amber rings telegraph attacks; dodge or parry as the strike arrives. Attacks, blocks and dodges spend spirit; it regenerates after a brief rest.</p></details><button id="respawn" hidden>Return to the path · A / Space</button>`;
+  panel.innerHTML = `<small>THE CEDAR WARDENS · OPTIONAL DUELS</small><div class="combat-bars"><label>Vitality <progress id="vitality" max="100" value="100"></progress></label><label>Spirit <progress id="stamina" max="100" value="100"></progress></label><label id="posture-row" hidden>Foe posture <progress id="posture" max="100" value="0"></progress></label></div><div id="combat-stance" role="status"></div><div id="combo" role="status"></div><div id="combat-phase"></div><details><summary>Combat guide · J / K or RB / LB</summary><p>J / RB · light &nbsp; K / LB · heavy (hold to charge)<br>Alt / B · dodge &nbsp; Q / LT · guard; tap before impact to parry<br>F / RS click · lock target &nbsp; Space / A · jump / aerial follow-up<br>${STANCE_BINDINGS.map((b) => `${b.label} · ${STANCES[b.stance].label} stance`).join(" &nbsp; ")}</p><p>Blade: light → light → light sweeps; light → light → heavy launches; light → heavy / heavy → light finish; heavy → heavy crushes.<br>Wind: four quick lights end in a flurry; any heavy follow-up rises into a launcher; heavy opens with a long thrust.<br>Mountain: light → light hammers; heavy → heavy quakes all around; any mixed pair is a posture breaker.<br>Buffer the next press late in recovery. One aerial light per jump.</p><p>Hits and perfect parries fill a foe's posture. When it breaks, strike to finish. Heavy while falling from a height plunges; light while sprinting thrusts.</p><p>The Ashen Patrol camps east of the path: the spearman out-reaches you, the archer's arrows can be parried back, the brute shrugs off light blows and grabs (dodge it), and the duelist turns aside an opening blow unless it is a heavy art.</p><p>The wardens wait off the lantern path at the cedar courtyard. Amber rings telegraph attacks; dodge or parry as the strike arrives. Attacks, blocks and dodges spend spirit; it regenerates after a brief rest.</p></details><button id="respawn" hidden>Return to the path · A / Space</button>`;
   document.querySelector("#app").append(panel);
   const q = (s) => panel.querySelector(s);
   let snapshot = core.update(0, {}, position()),
@@ -55,16 +86,21 @@ export function createCombatRuntime(
       try {
         prior = JSON.parse(storage.getItem(KEY) || "null");
       } catch {}
-      const validIds = new Set(enemies.map((e) => e.id));
+      const all = data.defeatedIds;
+      data.defeatedIds = all.filter((id) => legacyIds.has(id));
       if (prior?.version === 1 && Array.isArray(prior.defeatedIds))
         data.defeatedIds = [
           ...new Set([
             ...data.defeatedIds,
-            ...prior.defeatedIds.filter((id) => validIds.has(id)),
+            ...prior.defeatedIds.filter((id) => legacyIds.has(id)),
           ]),
         ];
       storage.setItem(KEY, JSON.stringify(data));
-      return true;
+      const priorArts = COMBAT_ARTS_SAVE.read(storage).data?.defeatedIds ?? [];
+      return COMBAT_ARTS_SAVE.write(storage, {
+        stance: core.stance,
+        defeatedIds: [...new Set([...all, ...priorArts].filter((id) => artsIds.has(id)))].sort(),
+      });
     } catch {
       return false;
     }
@@ -80,7 +116,10 @@ export function createCombatRuntime(
   }
   q("#respawn").onclick = respawn;
   function readInput(keys, pad) {
-    return controls.sample(keys, pad);
+    const input = controls.sample(keys, pad);
+    const stance = controls.stance(keys, pad);
+    if (stance) input.stance = stance;
+    return input;
   }
   function step(dt, keys, pad, movement, input = readInput(keys, pad)) {
     const respawnHeld = keys.has("Space") || !!pad?.buttons?.[0]?.pressed;
@@ -90,7 +129,7 @@ export function createCombatRuntime(
     }
     respawnWasHeld = respawnHeld;
     const previous = snapshot.player;
-    const spec = ATTACKS[previous.action];
+    const spec = MOVES[previous.action];
     const finishing =
       spec && previous.timer + dt >= spec.startup + spec.active + spec.recovery;
     let targetId = snapshot.targetId;
@@ -129,7 +168,7 @@ export function createCombatRuntime(
     const mayTurn = !spec || finishing || input.dodge;
     player.rotation.y = mayTurn ? desired : swingFacing;
     snapshot = core.update(dt, input, { ...position(), ...movement });
-    if (ATTACKS[snapshot.player.action]) {
+    if (MOVES[snapshot.player.action]) {
       if (
         !spec ||
         snapshot.player.action !== previous.action ||
@@ -143,9 +182,25 @@ export function createCombatRuntime(
       if (event.type === "enemyHit") impact = 0.08;
       if (event.type === "parry")
         notice("Perfect parry · the warden is staggered.");
+      if (event.type === "postureBreak")
+        notice("Posture broken · strike now for a finisher.");
+      if (event.type === "execution") impact = 0.16;
+      if (event.type === "enemyParry")
+        notice("The duelist turns your blade aside · guard the riposte.");
+      if (event.type === "grabbed")
+        notice("The brute seizes you · dodge its reach next time.");
+      if (event.type === "deflect") notice("Arrow deflected back to the archer.");
+      if (event.type === "stance") {
+        notice(`${STANCES[event.stance].label} stance.`);
+        save();
+      }
       if (event.type === "enemyDefeated") {
         save();
-        notice("A warden yields. Your victory is remembered.");
+        notice(
+          artsIds.has(event.id)
+            ? `The patrol ${event.id.replace("patrol-", "")} yields. Your victory is remembered.`
+            : "A warden yields. Your victory is remembered.",
+        );
       }
       if (event.type === "playerDeath") {
         save();
@@ -170,6 +225,23 @@ export function createCombatRuntime(
     );
     q("#vitality").value = snapshot.player.health;
     q("#stamina").value = snapshot.player.stamina;
+    // Posture of the locked foe, else of the nearest engaged one.
+    const foe =
+      snapshot.enemies.find((e) => e.id === snapshot.targetId && e.health > 0) ??
+      snapshot.enemies
+        .filter(
+          (e) =>
+            e.health > 0 &&
+            Math.hypot(e.x - player.position.x, e.z - player.position.z) < 6,
+        )
+        .sort(
+          (a, b) =>
+            Math.hypot(a.x - player.position.x, a.z - player.position.z) -
+            Math.hypot(b.x - player.position.x, b.z - player.position.z),
+        )[0];
+    q("#posture-row").hidden = !foe;
+    if (foe) q("#posture").value = (100 * foe.posture) / foe.maxPosture;
+    q("#combat-stance").textContent = `${STANCES[snapshot.player.stance].label} stance${snapshot.player.phase === "falling" ? " · plunging" : ""}`;
     q("#combo").textContent = snapshot.player.combo
       .map((c) =>
         c === "light" ? "LIGHT" : c === "airLight" ? "AIR LIGHT" : "HEAVY",

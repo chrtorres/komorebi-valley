@@ -32,14 +32,14 @@ assert(
   "EVIDENCE_DIR must be outside repository",
 );
 const caseStart = Number(process.env.CASE_START || 1),
-  caseEnd = Number(process.env.CASE_END || 8);
+  caseEnd = Number(process.env.CASE_END || 11);
 assert(
   Number.isInteger(caseStart) &&
     Number.isInteger(caseEnd) &&
     caseStart >= 1 &&
-    caseEnd <= 8 &&
+    caseEnd <= 11 &&
     caseStart <= caseEnd,
-  "CASE_START/CASE_END must select1..8",
+  "CASE_START/CASE_END must select1..11",
 );
 async function manifest() {
   const files = [
@@ -85,7 +85,7 @@ async function report(status) {
         evidence,
         caseStart,
         caseEnd,
-        totalCases: 8,
+        totalCases: 11,
         requestedBackend: gpuRequested ? "angle-gl" : "swiftshader",
         browserArgs,
         sourceHashes,
@@ -227,7 +227,7 @@ async function bossRoute(p) {
   }
   await route(p, { x: 10, z: -69 }, 0);
 }
-async function test(name, run) {
+async function test(name, run, query = "") {
   const caseIndex = ++index;
   if (caseIndex < caseStart || caseIndex > caseEnd) return;
   const context = await browser.newContext({
@@ -265,7 +265,7 @@ async function test(name, run) {
     });
   });
   try {
-    await page.goto(baseURL, { timeout: 90000 });
+    await page.goto(baseURL + query, { timeout: 90000 });
     await page.waitForFunction(() => window.valley?.state?.storm);
     details = await Promise.race([
       run(page),
@@ -550,6 +550,89 @@ try {
     assert.equal(s.shrine, 2);
     assert(Math.hypot(pos[0] - SHRINES[2].x, pos[2] - SHRINES[2].z) < 0.7);
   });
+  await test("Celestial Storm is the main game: ?start=storm boots into it with a wide crown and sky strikes", async (p) => {
+    const s = await snapshot(p);
+    assert(s.active, "player start mode opens the Storm");
+    assert.equal(await p.locator("header h1").textContent(), "Celestial Storm");
+    assert(await p.locator("#storm-tutorial").isVisible(), "tutorial toggle is on the Storm HUD");
+    assert(!(await p.locator("#storm-enter").isVisible()));
+    await press(p, "Space");
+    await advance(p, 140);
+    await press(p, "KeyV");
+    await p.waitForFunction(() => window.valley.state.storm.hover);
+    await advance(p, 250);
+    const crown = await p.evaluate(() => {
+      const scene = window.valley.player.parent;
+      const forks = scene.getObjectByName("StormCrownStrikes").children.filter((o) => o.name.startsWith("StormCrownFork_"));
+      return { crown: scene.getObjectByName("StormCrown")?.visible, forks: forks.filter((o) => o.visible).length };
+    });
+    assert(crown.crown, "storm crown visible while hovering");
+    assert(crown.forks > 0, "forks strike the ground around the player");
+    await p.screenshot({ path: path.join(evidence, "09a-storm-crown-hover.png") });
+    await p.waitForFunction(
+      () => window.valley.player.parent.getObjectByName("Storm sky lightning").children.some((o) => o.visible),
+      null, { timeout: 20000, polling: 16 },
+    );
+    await p.screenshot({ path: path.join(evidence, "09b-sky-strike.png") });
+    return crown;
+  }, "?start=storm");
+  await test("tutorial toggle: player boot keeps the pass spot; HUD button and T round trip; save resumes", async (p) => {
+    // A returning player with a Veiled Pass journey but no Storm save yet.
+    const spot = { x: -12.5, z: 9.5 };
+    await route(p, spot, 1.2);
+    await p.evaluate(() => window.valley.save());
+    assert.equal(await p.evaluate(() => localStorage.getItem("komorebi.storm.v1")), null);
+    await p.goto(baseURL + "?start=player");
+    await p.waitForFunction(() => window.valley?.state?.storm);
+    assert((await snapshot(p)).active, "the player rule opens the Storm for a new campaign");
+    await p.locator("#storm-tutorial").click();
+    await p.waitForFunction(() => window.valley.state.storm.active === false);
+    assert.equal(await p.locator("header h1").textContent(), "Tutorial · The Veiled Pass");
+    let pos = await p.evaluate(() => window.valley.state.position);
+    assert(Math.hypot(pos[0] - spot.x, pos[2] - spot.z) < 0.6, `returned to the pass spot, got ${pos}`);
+    await enter(p);
+    await press(p, "KeyT");
+    await p.waitForFunction(() => window.valley.state.storm.active === false);
+    pos = await p.evaluate(() => window.valley.state.position);
+    assert(Math.hypot(pos[0] - spot.x, pos[2] - spot.z) < 0.6, "T also returns to the pass spot");
+    await enter(p);
+    await p.evaluate(() => window.valley.save());
+    const before = await p.evaluate(() => ({
+      storm: JSON.parse(localStorage.getItem("komorebi.storm.v1")),
+      journey: JSON.parse(localStorage.getItem("komorebi.journey.v1")),
+    }));
+    assert(before.storm?.active === true && before.journey, "both saves written");
+    // No ?start=storm: the saved campaign alone must decide.
+    await p.goto(baseURL + "?start=player");
+    await p.waitForFunction(() => window.valley?.state?.storm);
+    const after = await snapshot(p);
+    assert(after.active, "a saved Storm campaign resumes in the Storm");
+    assert.deepEqual(after.levels, before.storm.levels);
+    assert.deepEqual(await p.evaluate(() => window.valley.state.lit), before.journey.lit ?? []);
+    return { before };
+  }, "?start=pass");
+  await test("Xbox View returns to the tutorial, Menu re-enters; View is ignored in a shrine menu", async (p) => {
+    assert((await snapshot(p)).active);
+    await shrine(p, 0, true);
+    await pad(p, [8]);
+    await advance(p, 60);
+    await pad(p, []);
+    await advance(p, 60);
+    assert((await snapshot(p)).active, "View does nothing while the shrine menu is open");
+    await pad(p, [1]);
+    await advance(p, 60);
+    await pad(p, []);
+    await advance(p, 60);
+    await pad(p, [8]);
+    await advance(p, 60);
+    await pad(p, []);
+    await p.waitForFunction(() => window.valley.state.storm.active === false);
+    await advance(p, 60);
+    await pad(p, [9]);
+    await advance(p, 60);
+    await pad(p, []);
+    await p.waitForFunction(() => window.valley.state.storm.active === true);
+  }, "?start=storm");
 } finally {
   const after = await manifest(),
     changed = [

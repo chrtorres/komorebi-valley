@@ -1,17 +1,20 @@
 import { createSakuraGroves } from "./sakura-groves.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { createKoiHabitat, pondHeight, pondRadius, POND_X, POND_Z } from "./koi/habitat.js";
+import { createKoiHabitat, pondRadius, POND_X, POND_Z } from "./koi/habitat.js";
 import { createLeafCards, createGrassGeometry } from "./valley-vegetation.js";
 import { createKitPlacer, placeTorii } from "./shrine-kit.js";
-const pathX = (z) => 5 + Math.sin((z - 16) * 0.055) * 8;
-const rawHeight = (x, z) =>
-  Math.sin(z * 0.045) * 1.4 +
-  Math.sin(x * 0.065) * 0.7 +
-  Math.max(0, -z - 12) * 0.11;
-const pondY = rawHeight(POND_X, POND_Z) + 0.05;
-/** Ground height (m). Pure, so physics and course checks can run headlessly. */
-export const terrainHeight = (x, z) => pondHeight(x, z, rawHeight(x, z), pondY);
+import { BROOK, pathX } from "./terrain-features.js";
+import { createBrookWater } from "./water.js";
+import { brookSurfaceY, POND_Y as pondY, VALLEY_REGION } from "./regions/valley.js";
+import { terrainHeight, tintGround } from "./regions/index.js";
+import { placeTravelShrine } from "./regions/shrine.js";
+/**
+ * Ground height (m) over every region (src/regions/): the valley's own function (including the
+ * brook channel) everywhere except across a region boundary band and inside a neighbouring
+ * region. Pure, so physics and course checks can run headlessly.
+ */
+export { terrainHeight };
 
 // Deterministic authored landscape: collision height and rendered ground share one function.
 export function createWorld(T, scene) {
@@ -87,6 +90,10 @@ export function createWorld(T, scene) {
       );
     }
     const tex = new T.CanvasTexture(c);
+    // The surface kind the atmosphere maps in world space instead of by these (stretching) UVs,
+    // and the average linear colour the canvas carried, which the base colour takes over.
+    tex.userData.surface = kind === "wood" ? "timber" : "stone";
+    tex.userData.average = new T.Color(kind === "wood" ? "#a49583" : "#cbcbc1").toArray();
     tex.colorSpace = T.SRGBColorSpace;
     tex.wrapS = tex.wrapT = T.RepeatWrapping;
     tex.anisotropy = 4;
@@ -150,17 +157,20 @@ export function createWorld(T, scene) {
     m.quaternion.setFromUnitVectors(new T.Vector3(0, 1, 0), delta.normalize());
     return m;
   }
-  // Subdivide shoreline cells only; the valley retains its coarse distant mesh.
-  const terrainAxis = (center) => {
+  // Subdivide shoreline and brook cells only; the valley retains its coarse distant mesh.
+  // `spans` are the [lo, hi] ranges (m) whose cells split into four.
+  const terrainAxis = (spans) => {
     const axis = [];
     for (let i = 0; i < 150; i++) {
       const start = -120 + i * 1.6;
-      const segments = Math.abs(start + .8 - center) < 10 ? 4 : 1;
+      const middle = start + .8;
+      const segments = spans.some(([lo, hi]) => middle > lo && middle < hi) ? 4 : 1;
       for (let j = 0; j < segments; j++) axis.push(start + 1.6 * j / segments);
     }
     return [...axis, 120];
   };
-  const xs = terrainAxis(POND_X), zs = terrainAxis(POND_Z);
+  const xs = terrainAxis([[POND_X - 10, POND_X + 10], [BROOK.x0 - 8, BROOK.x0 + 8]]),
+    zs = terrainAxis([[POND_Z - 10, POND_Z + 10], [BROOK.zSource - 2, BROOK.zMouth + 2]]);
   const ground = new T.PlaneGeometry(240, 240, xs.length - 1, zs.length - 1);
   ground.rotateX(-Math.PI / 2);
   const p = ground.attributes.position,
@@ -171,7 +181,8 @@ export function createWorld(T, scene) {
     humus = new T.Color("#5e5343"),
     fern = new T.Color("#47583f"),
     shoulder = new T.Color("#706551"),
-    tint = new T.Color();
+    tint = new T.Color(),
+    regionTint = new T.Color();
   for (let i = 0; i < p.count; i++) {
     const x = xs[i % xs.length],
       z = zs[Math.floor(i / xs.length)],
@@ -188,6 +199,7 @@ export function createWorld(T, scene) {
     c.lerp(shoulder, verge * .72);
     if (Math.hypot((x - POND_X) / 7.5, (z - POND_Z) / 5.9) < 1)
       c.lerp(bed, T.MathUtils.smoothstep(pondY - y, -.14, .60) * .85);
+    tintGround(c, x, z, regionTint);
     cs.push(c.r, c.g, c.b);
   }
   // Retain the established distribution of trees and architecture after ground refinement.
@@ -276,6 +288,8 @@ export function createWorld(T, scene) {
     const x = pathX(z);
     placeTorii(kit, x, height(x, z), z, 5.3, 5.6);
   }
+  // Region one's fast-travel shrine (kit placements only: it adds instances, not draw calls).
+  placeTravelShrine(kit, VALLEY_REGION.shrine, height);
   // Leaf cards and grass are instanced so vegetation density does not imply thousands of draws.
   const leaves = createLeafCards(T, 22400);
   scene.add(leaves);
@@ -662,9 +676,13 @@ export function createWorld(T, scene) {
     }
     batch.geometries.forEach((g) => g.dispose());
   }
+  // The brook's water joins the scene after the architecture batches above, which would merge it.
+  const brook = createBrookWater(T, { surfaceY: brookSurfaceY, groundHeight: height });
+  scene.add(brook);
   return {
     height,
     pond,
+    brook,
     cameraObstacles,
     vaultBarriers,
     watchMarker,
@@ -677,6 +695,8 @@ export function createWorld(T, scene) {
       petals.position.x = Math.sin(time * 0.08) * 4;
       petals.position.y = (-time * 0.09) % 6;
       leaves.rotation.z = Math.sin(time * 0.4) * 0.0006;
+      brook.material.uniforms.pondTime.value = time;
+      brook.material.uniforms.stormLight.value = stormActive ? 1 : 0;
       currents.forEach(
         (c, i) => (c.material.opacity = 0.12 + Math.sin(time * 1.4 + i) * 0.07),
       );

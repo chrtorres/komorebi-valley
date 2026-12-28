@@ -9,8 +9,21 @@
  * Enemy phases: windup/telegraph, attack/active/strike, recover/recovery, dead.
  * Core enemy timer counts DOWN; player timer is total elapsed attack time.
  * Unknown phases are safe idle poses. This helper never changes gameplay state.
+ * Archetypes reuse the warden model with placeholder differences (scale, a
+ * coloured sashimono banner, spear / bow stand-ins); final models come later.
+ * The nearest MAX_VISIBLE live enemies are drawn; projectiles use a fixed pool.
  */
 import { loadShrineKit } from "./shrine-kit.js";
+import { ARTS } from "./combat-core.js";
+
+const MAX_VISIBLE = 5;
+// Placeholder silhouettes per archetype until the dedicated models arrive.
+const LOOKS = {
+  spearman: { scale: 1, banner: 0xd9a441, weaponLength: 2.5 },
+  archer: { scale: 0.94, banner: 0x6fae5a, bow: true },
+  brute: { scale: 1.3, banner: 0xb8433a, weaponLength: 1.25 },
+  duelist: { scale: 1, banner: 0x8a6fd1, weaponLength: 1 },
+};
 
 export function createCombatView(T, scene, player, { playerWeapon = true } = {}) {
   const geometries = new Set(),
@@ -24,6 +37,7 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
     cone: ownGeometry(new T.ConeGeometry(1, 1, 6)),
     ring: ownGeometry(new T.RingGeometry(0.93, 1, 48)),
     spark: ownGeometry(new T.OctahedronGeometry(1, 0)),
+    bow: ownGeometry(new T.TorusGeometry(0.55, 0.018, 4, 18, Math.PI)),
   };
   const material = (color, emissive = color, intensity = 0.18) =>
     ownMaterial(
@@ -188,7 +202,12 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
       v.node.add(o);
     }
   }
-  function makeWarden(id) {
+  const bannerMaterials = new Map();
+  const bannerMaterial = (color) => {
+    if (!bannerMaterials.has(color)) bannerMaterials.set(color, material(color, color, 0.35));
+    return bannerMaterials.get(color);
+  };
+  function makeWarden(id, archetype = "warden") {
     const node = new T.Group();
     node.name = `SpiritWarden_${id}`;
     root.add(node);
@@ -233,7 +252,20 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
     ring.visible = false;
     const health = healthSprite();
     node.add(health.sprite);
-    const v = { node, weapon, ring, health, body, dressed: false };
+    const look = LOOKS[archetype];
+    if (look) {
+      node.scale.setScalar(look.scale);
+      // Sashimono: a small back banner in the archetype's colour, with its pole.
+      mesh(node, geo.box, bannerMaterial(look.banner), [0, 2.05, -0.24], [0.02, 0.62, 0.3]);
+      mesh(node, geo.box, mat.grip, [0, 1.85, -0.2], [0.025, 1.0, 0.025]);
+      if (look.weaponLength) weapon.scale.set(1, look.weaponLength, 1);
+      if (look.bow) {
+        weapon.visible = false;
+        const bow = mesh(node, geo.bow, mat.grip, [0.38, 1.15, 0.18], [1, 1, 1]);
+        bow.rotation.set(0, Math.PI / 2, Math.PI / 2);
+      }
+    }
+    const v = { node, weapon, ring, health, body, dressed: false, archetype };
     dressWarden(v);
     return v;
   }
@@ -259,6 +291,13 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
     node.visible = false;
     sparks.push({ node, life: 0, velocity: new T.Vector3() });
   }
+  // Arrow pool: thin shafts shown only while a projectile is in flight.
+  const arrows = [];
+  for (let i = 0; i < 6; i++) {
+    const node = mesh(root, geo.box, mat.steel, [0, 0, 0], [0.025, 0.025, 0.72]);
+    node.visible = false;
+    arrows.push(node);
+  }
   const seenHits = new Set(),
     seenEventBatches = new WeakSet();
   let eventCounter = 0,
@@ -277,6 +316,9 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
     finisher: [0.21, 0.17, 0.38],
     crusher: [0.28, 0.2, 0.48],
     charged: [0.18, 0.22, 0.48],
+    ...Object.fromEntries(
+      Object.entries(ARTS).map(([name, a]) => [name, [a.startup, a.active, a.recovery]]),
+    ),
   };
   const isAttack = (phase) => ["attack", "active", "strike"].includes(phase);
   const isWindup = (phase) =>
@@ -361,10 +403,14 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
       trail.visible = false;
     }
     const visibleIds = new Set();
-    for (const e of Array.isArray(combatState.enemies)
-      ? combatState.enemies
-      : []) {
-      if (!e || e.id == null || visibleIds.has(e.id) || visibleIds.size >= 3)
+    const px = player.position.x,
+      pz = player.position.z;
+    // Nearest live enemies first so a large roster never draws far-off foes.
+    const roster = (Array.isArray(combatState.enemies) ? combatState.enemies : [])
+      .filter((e) => e && Number.isFinite(e.x) && Number.isFinite(e.z))
+      .sort((a, b) => Math.hypot(a.x - px, a.z - pz) - Math.hypot(b.x - px, b.z - pz));
+    for (const e of roster) {
+      if (!e || e.id == null || visibleIds.has(e.id) || visibleIds.size >= MAX_VISIBLE)
         continue;
       if (
         !Number.isFinite(e.x) ||
@@ -376,7 +422,7 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
       visibleIds.add(e.id);
       let v = wardens.get(e.id);
       if (!v) {
-        v = makeWarden(e.id);
+        v = makeWarden(e.id, e.archetype);
         wardens.set(e.id, v);
       }
       v.node.position.set(e.x, e.y, e.z);
@@ -394,10 +440,14 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
         0,
         windup ? -0.5 : -0.15,
       );
-      v.ring.visible = windup || isAttack(e.phase);
+      const staggered = e.phase === "staggered";
+      v.ring.visible = windup || isAttack(e.phase) || staggered || e.phase === "grab";
       v.ring.position.set(e.x, e.y + 0.035, e.z);
-      v.ring.scale.setScalar(windup ? 1.1 + t * 0.5 : 1.6);
-      v.ring.material.color.setHex(windup ? 0xefb458 : 0xf27759);
+      v.ring.scale.setScalar(staggered ? 1.25 + 0.08 * Math.sin(clock * 9) : windup ? 1.1 + t * 0.5 : 1.6);
+      // Gold: posture broken. Crimson: unblockable grab. Amber: telegraph. Red: strike.
+      v.ring.material.color.setHex(
+        staggered ? 0xfff0b0 : e.phase === "grab" || (windup && e.move === "grab") ? 0xd2202f : windup ? 0xefb458 : 0xf27759,
+      );
       v.ring.material.opacity = windup ? 0.45 + 0.25 * t : 0.7;
       const ratio = Math.round(
         T.MathUtils.clamp(
@@ -406,7 +456,10 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
           1,
         ) * 100,
       );
-      if (ratio !== v.health.ratio) {
+      const posture = Math.round(
+        T.MathUtils.clamp(number(e.posture) / Math.max(1, number(e.maxPosture, 100)), 0, 1) * 20,
+      );
+      if (ratio !== v.health.ratio || posture !== v.health.posture) {
         const ctx = v.health.canvas.getContext("2d");
         if (ctx) {
           ctx.clearRect(0, 0, 128, 24);
@@ -414,11 +467,26 @@ export function createCombatView(T, scene, player, { playerWeapon = true } = {})
           ctx.fillRect(1, 3, 126, 18);
           ctx.fillStyle = "#8fe0c8";
           ctx.fillRect(4, 6, (120 * ratio) / 100, 12);
+          // Posture fills from the centre outwards, Sekiro-style, below the health bar.
+          if (posture) {
+            ctx.fillStyle = posture >= 20 ? "#fff0b0" : "#e8a640";
+            ctx.fillRect(64 - (60 * posture) / 20, 18, (120 * posture) / 20, 3);
+          }
           v.health.texture.needsUpdate = true;
         }
         v.health.ratio = ratio;
+        v.health.posture = posture;
       }
     }
+    const shots = Array.isArray(combatState.projectiles) ? combatState.projectiles : [];
+    arrows.forEach((node, i) => {
+      const r = shots[i];
+      node.visible = Boolean(r && [r.x, r.y, r.z, r.vx, r.vz].every(Number.isFinite));
+      if (!node.visible) return;
+      node.position.set(r.x, r.y, r.z);
+      node.rotation.set(-Math.atan2(number(r.vy), Math.hypot(r.vx, r.vz)), Math.atan2(r.vx, r.vz), 0);
+      node.material = r.deflected ? mat.glow : mat.steel;
+    });
     for (const [id, v] of wardens)
       if (!visibleIds.has(id)) {
         removeWarden(v);

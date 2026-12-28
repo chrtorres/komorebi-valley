@@ -51,7 +51,7 @@ Read the watch marker (E / X) to begin. Five objectives follow:
 4. Climb the roof to the ridge and light the beacon (E / X).
 5. Defeat the Hollow General. Parry by guarding just before its blows land, then strike.
 
-A tracker, a waypoint light, mission cards and a debrief with your time guide the run. Progress saves under `komorebi-mission-v1`. Reading the marker again after completion replays the run.
+A tracker, a waypoint light, mission cards and a debrief with your time guide the run. Progress saves under `komorebi.missions.v2` (older `komorebi-mission-v1` saves are migrated and left untouched). Reading the marker again after completion replays the run. Press L (or Xbox View) for the journal: missions, objectives, entries and decisions.
 
 ## Free-running
 

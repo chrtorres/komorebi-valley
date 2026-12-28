@@ -51,7 +51,7 @@ export function createStormRuntime(
   const ui = document.createElement("section");
   ui.id = "storm-hud";
   ui.innerHTML = `<button id="storm-enter">Enter the Celestial Storm · Menu / Start</button>
-    <div id="storm-status" hidden><strong id="storm-weapon"></strong><span id="storm-resources"></span><p id="storm-objective"></p><p class="storm-controls">RB / J light · LB / K heavy & slam · Y / R lightning · B / Alt dash · LS click / V ascend · LT / Q guard</p></div>
+    <div id="storm-status" hidden><strong id="storm-weapon"></strong><span id="storm-resources"></span><p id="storm-objective"></p><p class="storm-controls">RB / J light · LB / K heavy & slam · Y / R lightning · B / Alt dash · LS click / V ascend · LT / Q guard</p><button id="storm-tutorial">Tutorial · The Veiled Pass · View / T</button></div>
     <div id="storm-menu" role="dialog" aria-label="Shrine checkpoint" hidden></div>`;
   document.querySelector("#app").append(ui);
   const byId = (id) => ui.querySelector("#" + id),
@@ -165,7 +165,7 @@ export function createStormRuntime(
         .join("")}</div>
       ${menu.index === 0 ? '<button data-trial="parry">Trial of the Bell · parry three pulses</button>' : ""}
       ${menu.index === 1 ? '<button data-trial="flight">Trial of Petals · clear four airborne rings</button>' : ""}
-      <button id="storm-close">Leave shrine</button><button id="storm-leave">Return to the Veiled Pass</button>`;
+      <button id="storm-close">Leave shrine</button><button id="storm-leave">Tutorial · The Veiled Pass</button>`;
     }
     const buttons = dialog.querySelectorAll("button:not(:disabled)");
     focused = Math.min(focused, buttons.length - 1);
@@ -177,11 +177,33 @@ export function createStormRuntime(
     showMenu();
     controls.reset();
   }
+  const PASS_RETURN = "komorebi.pass-return.v1";
   function enter() {
+    if (!snapshot.active) {
+      try {
+        const { x, z } = player.position;
+        if (Number.isFinite(x) && Number.isFinite(z))
+          storage.setItem(PASS_RETURN, JSON.stringify({ x, z }));
+      } catch {}
+    }
     campaign.enter();
     snapshot = campaign.snapshot;
     scenery.setActive(true);
     moveTo(SHRINES[0]);
+    syncUI();
+  }
+  function leave() {
+    if (menu) closeMenu();
+    campaign.leave();
+    snapshot = campaign.snapshot;
+    scenery.setActive(false);
+    let back = null;
+    try {
+      back = JSON.parse(storage.getItem(PASS_RETURN));
+    } catch {}
+    const valid = back && Number.isFinite(back.x) && Number.isFinite(back.z) &&
+      Math.abs(back.x) < 85 && Math.abs(back.z) < 85;
+    moveTo(valid ? { x: back.x, z: back.z } : { x: 5, z: 16 });
     syncUI();
   }
   function interact() {
@@ -197,6 +219,7 @@ export function createStormRuntime(
     }
   }
   byId("storm-enter").onclick = enter;
+  byId("storm-tutorial").onclick = leave;
   dialog.addEventListener("click", (e) => {
     const button = e.target.closest("button");
     if (!button) return;
@@ -205,12 +228,7 @@ export function createStormRuntime(
       return;
     }
     if (button.id === "storm-leave") {
-      closeMenu();
-      campaign.leave();
-      snapshot = campaign.snapshot;
-      scenery.setActive(false);
-      moveTo({ x: 5, z: 16 });
-      syncUI();
+      leave();
       return;
     }
     if (button.dataset.weapon)
@@ -247,10 +265,10 @@ export function createStormRuntime(
       .classList.toggle("storm-active", snapshot.active);
     document.querySelector("header h1").textContent = snapshot.active
       ? "Celestial Storm"
-      : "The Veiled Pass";
+      : "Tutorial · The Veiled Pass";
     document.querySelector("header p").textContent = snapshot.active
       ? "The Shrine Order has fallen."
-      : "Something woke beyond the cedars.";
+      : "Learn the path, then enter the Celestial Storm.";
     byId("storm-enter").hidden = snapshot.active;
     status.hidden = !snapshot.active;
     const legacy = document.querySelector("#combat-hud");
@@ -354,7 +372,7 @@ export function createStormRuntime(
       targetId: snapshot.combat.targetId,
     };
   }
-  function render(dt, time, airborne) {
+  function render(dt, time, airborne, reduced = false) {
     snapshot = campaign.snapshot;
     group.visible = snapshot.active;
     scenery.update(
@@ -385,6 +403,8 @@ export function createStormRuntime(
       {
         ...snapshot,
         airborne,
+        reduced,
+        effects: menu ? [] : snapshot.effects,
         attack: { ...snapshot.attack, weapon: snapshot.weapon },
       },
       dt,
@@ -398,6 +418,7 @@ export function createStormRuntime(
     save,
     interact,
     enter,
+    leave,
     landing() {
       if (campaign.landing(getPos())) {
         sound("slam");

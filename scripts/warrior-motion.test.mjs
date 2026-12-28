@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { Group, Vector3 } from "three";
-import { connectWarrior, solveLeg, strideFoot } from "../src/warrior-motion.js";
+import { connectWarrior, restingSkirt, solveLeg, stepSkirt, strideFoot } from "../src/warrior-motion.js";
 import { VAULT_SECONDS } from "../src/vault.js";
 
 const sides = ["Left", "Right"];
@@ -75,7 +75,7 @@ test("leg solver reaches plausible ankle targets with forward knee flexion", () 
 });
 
 test("walking transfers between planted feet and sprinting adds flight", () => {
-  for (const speed of [3.6, 7]) {
+  for (const speed of [1.4, 7]) {
     const { joint, frame } = motionRig();
     const feet = sides.map(side => joint(side + "Foot"));
     const chest = joint("WarriorChest");
@@ -106,11 +106,11 @@ test("walking transfers between planted feet and sprinting adds flight", () => {
       const lead = feet[0].position.clone();
       const left = feet[0].getWorldPosition(lead).z;
       const right = feet[1].getWorldPosition(new Vector3()).z;
-      if (Math.abs(left - right) > .25 && chest.rotation.y * (left - right) < 0) opposed++;
+      if (Math.abs(left - right) > .15 && chest.rotation.y * (left - right) < 0) opposed++;
     }
     assert(steps >= 3 && steps <= 5, "cadence at the game's movement speed");
     assert(planted > 100 && opposed > 70);
-    if (speed === 3.6) {
+    if (speed === 1.4) {
       assert.equal(flights, 0);
       assert(doubleSupport > 20);
       assert(chest.rotation.x < .1 && elbow.rotation.x > -.6);
@@ -145,6 +145,22 @@ test("vault reaches before the deepest tuck and releases into a split landing", 
 });
 
 for (const fps of [20, 60]) {
+  test(`locking the target during a run blends the pelvis at ${fps} Hz`, () => {
+    for (let offset = 0; offset < fps; offset++) {
+      const free = motionRig(1 / fps);
+      const locked = motionRig(1 / fps);
+      for (let i = 0; i < fps + offset; i++) {
+        free.frame({ speed: 3.5 });
+        locked.frame({ speed: 3.5 });
+      }
+      free.frame({ speed: 3.5 });
+      locked.frame({ speed: 3.5, committedFacing: true });
+      const hipHeight = rig => rig.joint("WarriorPelvis").getWorldPosition(new Vector3()).y;
+      const displacement = Math.abs(hipHeight(free) - hipHeight(locked));
+      assert(displacement <= (fps === 60 ? .045 : .090), `lock shifted the pelvis ${displacement} m at phase ${offset}`);
+    }
+  });
+
   test(`a neutral input frame preserves the next sprint step at ${fps} Hz`, () => {
     for (let phaseSample = 0; phaseSample < Math.ceil(fps / 2); phaseSample++) {
       const continuous = motionRig(1 / fps);
@@ -263,7 +279,7 @@ for (const fps of [20, 60]) {
     assert(soles().every(point => point.y < .001 && Math.abs(point.x - body.position.x) < .12));
   });
 
-  test(`free turns ease the visible heading and committed actions align on the first frame at ${fps} Hz`, () => {
+  for (const speed of [1.4, 3.5]) test(`free turns at ${speed} m/s ease facing and keep planted contacts at ${fps} Hz`, () => {
     let planted = 0;
     for (let offset = 0; offset <= Math.ceil(fps / 2); offset += fps === 60 ? 3 : 1) {
       const { frame, scene, joint } = motionRig(1 / fps);
@@ -273,10 +289,10 @@ for (const fps of [20, 60]) {
         const toe = foot.localToWorld(new Vector3(0, -.07, .15));
         return heel.y <= toe.y + 1e-8 ? { point: heel, edge: "heel" } : { point: toe, edge: "toe" };
       });
-      for (let i = 0; i < fps + offset; i++) frame({ speed: 3.6 });
+      for (let i = 0; i < fps + offset; i++) frame({ speed });
       let previous = contacts();
       const turnFrame = () => {
-        frame({ speed: 3.6, heading: Math.PI / 2 });
+        frame({ speed, heading: Math.PI / 2 });
         const current = contacts();
         for (const [index, { point, edge }] of current.entries()) {
           const prior = previous[index];
@@ -297,7 +313,8 @@ for (const fps of [20, 60]) {
       frame({ speed: 0, heading: 0, reset: true });
       assert.equal(scene.rotation.y, 0);
     }
-    assert(planted >= fps, "sampled stable floor contacts across gait phases");
+    // Running has one support foot and flight rather than overlapping support.
+    assert(planted >= fps * (speed === 1.4 ? 1 : .5), "sampled stable floor contacts across gait phases");
   });
 }
 
@@ -316,7 +333,7 @@ test("export contains the complete rig and bounded runtime geometry", () => {
   const asset = readFileSync(new URL("../src/assets/warrior.glb", import.meta.url));
   assert.equal(asset.toString("ascii", 0, 4), "glTF");
   assert.equal(asset.readUInt32LE(8), asset.length);
-  assert(asset.length < 6_500_000, "character payload stays below 6.5 MB");
+  assert(asset.length < 16_000_000, "character payload stays below 16 MB");
   const design = JSON.parse(asset.toString("utf8", 20, 20 + asset.readUInt32LE(12)));
   const nodes = Object.fromEntries(design.nodes.map((node, i) => [node.name, i]));
   for (const side of ["Left", "Right"]) {
@@ -350,4 +367,49 @@ test("character export embeds the skin, eyelids, kasa, face wrap and head wrap",
     assert(material.normalTexture);
     assert(material.pbrMetallicRoughness.baseColorTexture);
   }
+});
+
+test("kusazuri swing out and trail through a turn, then settle", () => {
+  const { frame, joint } = motionRig(1 / 60);
+  const panels = Array.from({ length: 8 }, (_, i) => joint("Kusazuri" + i));
+  for (let i = 0; i < 60; i++) frame({ speed: 7 });
+  const straight = panels.map(p => p.rotation.z);
+  // A hard left curve at sprint pace (heading increasing): centripetal acceleration points left.
+  let heading = 0, peakTwist = 0, peakOut = 0;
+  for (let i = 0; i < 30; i++) {
+    heading += 5 / 60;
+    frame({ speed: 7, heading });
+    peakTwist = Math.min(peakTwist, panels[0].rotation.z);
+    // The plates on the outside of the curve (panel 2 at +X, panel 6 at -X) flare out.
+    peakOut = Math.min(peakOut, Math.min(panels[2].rotation.x, panels[6].rotation.x));
+  }
+  assert(straight.every(z => Math.abs(z) < .02), "a straight run leaves the skirt untwisted");
+  assert(peakTwist < -.08, `the skirt trails the turn (front plate twist ${peakTwist.toFixed(3)})`);
+  assert(peakOut < -.1, `a side plate flares outward (${peakOut.toFixed(3)})`);
+  // Stop turning: it springs back and settles without ringing forever.
+  for (let i = 0; i < 180; i++) frame({ speed: 7, heading });
+  assert(panels.every(p => Math.abs(p.rotation.z) < .03), "the twist settles after the turn");
+});
+
+test("a pivot in place winds the skirt up and a snapped guard facing does not", () => {
+  const { frame, joint } = motionRig(1 / 60);
+  const front = joint("Kusazuri0");
+  frame();
+  let heading = 0, wound = 0;
+  for (let i = 0; i < 12; i++) { heading -= 3 / 60; frame({ heading }); wound = Math.max(wound, front.rotation.z); }
+  assert(wound > .05, `turning right in place lags the skirt to the left (${wound.toFixed(3)})`);
+  const guard = motionRig(1 / 60);
+  guard.frame();
+  guard.frame({ heading: Math.PI, committedFacing: true, pose: { action: "guard", guarding: true } });
+  assert(Math.abs(guard.joint("Kusazuri0").rotation.z) < .01, "a facing snap is not a physical swing");
+});
+
+test("skirt pendulum is stable and bounded at low frame rates", () => {
+  const state = restingSkirt();
+  for (let i = 0; i < 200; i++)
+    stepSkirt(state, { dt: .1, velX: i % 2 ? 8 : -8, velZ: 0, yawRate: i % 2 ? 14 : -14 });
+  assert(Number.isFinite(state.x) && Math.hypot(state.x, state.z) <= .45 + 1e-9);
+  assert(Math.abs(state.twist) <= .4 + 1e-9);
+  for (let i = 0; i < 300; i++) stepSkirt(state, { dt: 1 / 30, velX: 0, velZ: 0, yawRate: 0 });
+  assert(Math.hypot(state.x, state.z) < .01 && Math.abs(state.twist) < .01, "settles at rest");
 });

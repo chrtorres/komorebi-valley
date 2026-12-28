@@ -1,0 +1,97 @@
+{
+  "kinds": {
+    "grass": {
+      "meanAlbedo": [
+        1.0333,
+        1.0052,
+        0.9166
+      ],
+      "normalSlopeRms": 0.2934,
+      "roughnessMean": 0.9282,
+      "metres": 3.2,
+      "texelsPerMetre": 320.0
+    },
+    "soil": {
+      "meanAlbedo": [
+        0.9886,
+        0.9787,
+        0.949
+      ],
+      "normalSlopeRms": 0.3519,
+      "roughnessMean": 0.8373,
+      "metres": 2.4,
+      "texelsPerMetre": 426.7
+    },
+    "rock": {
+      "meanAlbedo": [
+        0.9671,
+        0.9772,
+        0.9481
+      ],
+      "normalSlopeRms": 0.4402,
+      "roughnessMean": 0.7949,
+      "metres": 4.0,
+      "texelsPerMetre": 256.0
+    },
+    "mud": {
+      "meanAlbedo": [
+        1.0051,
+        0.9951,
+        0.985
+      ],
+      "normalSlopeRms": 0.2062,
+      "roughnessMean": 0.6386,
+      "metres": 2.0,
+      "texelsPerMetre": 512.0
+    },
+    "stone": {
+      "meanAlbedo": [
+        1.0001,
+        1.0001,
+        0.9801
+      ],
+      "normalSlopeRms": 0.3208,
+      "roughnessMean": 0.8382,
+      "metres": 1.6,
+      "texelsPerMetre": 640.0
+    },
+    "timber": {
+      "meanAlbedo": [
+        1.0242,
+        0.9944,
+        0.9447
+      ],
+      "normalSlopeRms": 0.3073,
+      "roughnessMean": 0.7209,
+      "metres": 1.2,
+      "texelsPerMetre": 853.3
+    },
+    "plaster": {
+      "meanAlbedo": [
+        1.0024,
+        0.9924,
+        0.9627
+      ],
+      "normalSlopeRms": 0.2054,
+      "roughnessMean": 0.8984,
+      "metres": 2.0,
+      "texelsPerMetre": 512.0
+    },
+    "roof": {
+      "meanAlbedo": [
+        0.9716,
+        0.9815,
+        0.9814
+      ],
+      "normalSlopeRms": 0.2222,
+      "roughnessMean": 0.5226,
+      "metres": 1.4,
+      "texelsPerMetre": 731.4
+    }
+  },
+  "size": 1024,
+  "encoding": {
+    "albedo": "RGB webp (lossy q90); linear multiplier = value / 255 * 2; mean 1.0",
+    "nr": "RGB webp (lossless); R,G = tangent-space normal x,y (0.5 flat), B = roughness"
+  }
+}
